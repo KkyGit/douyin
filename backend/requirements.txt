@@ -1,0 +1,24 @@
+# Boss 直聘自动投递 - 后端运行依赖
+# Python 3.10+（FastAPI 0.129+ 最低要求 3.10）
+
+# Web 框架（FastAPI 0.128+ 完全移除 Pydantic v1 支持，必须用 Pydantic v2 语法）
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+pydantic>=2.9.0,<3.0.0
+
+# 配置与数据
+pyyaml==6.0.2
+
+# HTTP 客户端（VLM 远程 API 调用）
+requests==2.32.3
+
+# 浏览器与系统操作
+pyautogui==0.9.54          # 鼠标键盘自动化（依赖 Pillow/pygetwindow/pymsgbox）
+psutil==6.1.1              # 进程检测（Edge 是否运行）
+pywin32==308               # win32gui 窗口标题检测
+
+# 视觉识别（模板匹配降级模式）
+opencv-python==4.10.0.84
+Pillow==11.0.0             # 与 pyautogui/opencv 共存无冲突
+
+# SSE 推送依赖 uvicorn 内置 StreamingResponse，无需额外包

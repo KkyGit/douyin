@@ -1,0 +1,48 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.egg-info/
+.env
+.venv/
+
+# Node
+node_modules/
+frontend/dist/
+frontend/.npm-cache/
+*.tsbuildinfo
+frontend/vite.config.js
+frontend/vite.config.d.ts
+
+# 运行时数据
+backend/data/*.db
+backend/data/screenshots/
+backend/logs/*
+!backend/logs/.gitkeep
+backend/report/output/*
+!backend/report/output/.gitkeep
+
+# 临时调试截图
+/*.png
+
+# 打包产物（只保留 build 下的脚本和图标）
+dist/
+build/build/
+build/dist/
+build/hooks/
+build/installer/
+build/pyinstaller/
+build/pyinstaller_work/
+build/temp/
+backend/build/
+backend/dist/
+*.spec.bak
+
+# IDE
+.vscode/
+.idea/
+
+# 系统
+.DS_Store
+Thumbs.db
