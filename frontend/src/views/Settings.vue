@@ -1,27 +1,27 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
-import { Refresh, Aim } from '@element-plus/icons-vue'
+import { Refresh } from '@element-plus/icons-vue'
 import { api } from '@/api/index'
 import ModelConfig from '@/components/ModelConfig.vue'
-import OnboardingGuide from '@/components/OnboardingGuide.vue'
-import { getCalibrateStatus, type CalibrateStatus } from '@/api/calibrate'
 
-const health = ref<{ status?: string; version?: string } | null>(null)
+interface HealthInfo {
+  status?: string
+  version?: string
+  service?: string
+}
+
+const health = ref<HealthInfo | null>(null)
 const healthError = ref<string | null>(null)
 const healthLoading = ref(false)
 
 const apiBase = import.meta.env.VITE_API_BASE || ''
 const isDev = import.meta.env.DEV
 
-// 校准状态
-const calibrateStatus = ref<CalibrateStatus | null>(null)
-const showGuide = ref(false)
-
 async function loadHealth() {
   healthLoading.value = true
   healthError.value = null
   try {
-    health.value = await api.get<{ status: string; version: string }>('/health')
+    health.value = await api.get<HealthInfo>('/health')
   } catch (e) {
     healthError.value = (e as Error)?.message || '健康检查失败'
     health.value = null
@@ -30,21 +30,8 @@ async function loadHealth() {
   }
 }
 
-async function loadCalibrateStatus() {
-  try {
-    calibrateStatus.value = await getCalibrateStatus()
-  } catch {
-    calibrateStatus.value = null
-  }
-}
-
-function openGuide() {
-  showGuide.value = true
-}
-
 onMounted(() => {
   loadHealth()
-  loadCalibrateStatus()
 })
 </script>
 
@@ -69,6 +56,9 @@ onMounted(() => {
         <el-descriptions-item label="版本">
           v{{ health?.version ?? '-' }}
         </el-descriptions-item>
+        <el-descriptions-item label="服务类型">
+          {{ health?.service ?? '-' }}
+        </el-descriptions-item>
         <el-descriptions-item label="后端地址">
           {{ apiBase || '(未配置)' }}
         </el-descriptions-item>
@@ -86,60 +76,29 @@ onMounted(() => {
       />
     </el-card>
 
-    <!-- 按钮坐标校准 -->
-    <el-card shadow="never" class="block-card">
-      <template #header>
-        <div class="card-header">
-          <span class="card-title">按钮坐标校准</span>
-          <el-button type="primary" :icon="Aim" @click="openGuide">
-            {{ calibrateStatus?.calibrated ? '重新校准' : '开始校准' }}
-          </el-button>
-        </div>
-      </template>
-      <el-alert
-        v-if="calibrateStatus?.calibrated"
-        type="success"
-        :closable="false"
-        style="margin-bottom: 12px"
-      >
-        已校准（{{ calibrateStatus.config?.calibrated_at || '未知时间' }}）
-      </el-alert>
-      <el-alert
-        v-else
-        type="warning"
-        :closable="false"
-        style="margin-bottom: 12px"
-      >
-        未校准。投递前需要先校准按钮坐标，否则会降级使用 OCR/VLM 定位（速度慢）。
-      </el-alert>
-      <el-descriptions v-if="calibrateStatus?.calibrated" :column="1" border size="small">
-        <el-descriptions-item label="职位卡片起点">
-          ({{ calibrateStatus.config?.card_start?.[0] }}, {{ calibrateStatus.config?.card_start?.[1] }})
-        </el-descriptions-item>
-        <el-descriptions-item label="立即沟通按钮">
-          ({{ calibrateStatus.config?.communicate_btn?.[0] }}, {{ calibrateStatus.config?.communicate_btn?.[1] }})
-        </el-descriptions-item>
-        <el-descriptions-item label="留在此页按钮">
-          ({{ calibrateStatus.config?.stay_btn?.[0] }}, {{ calibrateStatus.config?.stay_btn?.[1] }})
-        </el-descriptions-item>
-      </el-descriptions>
-    </el-card>
-
-    <!-- VLM 模型配置 -->
+    <!-- VLM / OCR 模型配置 -->
     <ModelConfig />
 
     <!-- 使用说明 -->
     <el-card shadow="never" class="block-card">
       <template #header>
-        <span class="card-title">使用说明</span>
+        <span class="card-title">使用说明（抖音 VLM / OCR 识别）</span>
       </template>
       <el-collapse>
-        <el-collapse-item title="Ollama 本地模式（推荐）" name="ollama">
+        <el-collapse-item title="VLM 视觉识别（推荐）" name="vlm">
           <ol class="doc-list">
+            <li>任务通过 VLM 识别评论区头像、昵称、私信按钮与发送结果，是主要识别手段</li>
             <li>安装 Ollama：<code>https://ollama.com</code></li>
             <li>拉取视觉模型：<code>ollama pull qwen3-vl:4b</code></li>
             <li>启动服务：<code>ollama serve</code>（默认端口 11434）</li>
-            <li>在本页填入模型名 → 保存配置 → 测试连接</li>
+            <li>在上方填入模型名 → 保存配置 → 测试连接后即可使用</li>
+          </ol>
+        </el-collapse-item>
+        <el-collapse-item title="OCR 辅助识别" name="ocr">
+          <ol class="doc-list">
+            <li>OCR 作为辅助手段，用于识别评论昵称与按钮文字，辅助 VLM 定位</li>
+            <li>可选 Ollama 视觉模型、OpenAI 兼容 API 或本地 tesseract 三种模式</li>
+            <li>在上方 ModelConfig 中切换 OCR 模式并测试连接</li>
           </ol>
         </el-collapse-item>
         <el-collapse-item title="远程 API 模式" name="remote">
@@ -151,14 +110,11 @@ onMounted(() => {
         </el-collapse-item>
         <el-collapse-item title="禁用模式" name="disabled">
           <p class="doc-text">
-            不调用任何模型，使用纯模板匹配识别职位卡片，准确率较低。仅作为 VLM 不可用时的降级方案。
+            不调用任何模型，使用纯模板匹配识别头像与按钮，准确率较低。仅作为 VLM 不可用时的降级方案。
           </p>
         </el-collapse-item>
       </el-collapse>
     </el-card>
-
-    <!-- 校准引导弹窗 -->
-    <OnboardingGuide v-model="showGuide" @done="loadCalibrateStatus" />
   </div>
 </template>
 

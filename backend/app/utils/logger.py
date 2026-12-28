@@ -2,7 +2,7 @@
 
 提供统一的 logger 工厂：
 - 同时输出到控制台和按日期滚动的文件
-- 文件位于 backend/logs/boss_auto_YYYY-MM-DD.log
+- 文件位于 backend/logs/douyin_dm_YYYY-MM-DD.log
 - SSE 推送由 services/task_service.py 单独维护内存日志缓冲
 """
 import logging
@@ -21,7 +21,7 @@ def _configure_root() -> None:
         return
 
     log_dir = get_log_dir()
-    log_file = log_dir / "boss_auto.log"
+    log_file = log_dir / "douyin_dm.log"
 
     formatter = logging.Formatter(
         fmt="%(asctime)s [%(levelname)s] %(name)s: %(message)s",

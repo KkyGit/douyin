@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# 启动/停止/查看 抖音评论私信自动化后端服务（端口 8088）
+# 用法：
+#   ./start_server.sh start    启动
+#   ./start_server.sh stop     停止
+#   ./start_server.sh status   查看状态
+#
+# 密钥不写入本脚本：优先读环境变量 DEEPSEEK_API_KEY；
+# 没有则尝试读取同目录的 .env.local（格式：DEEPSEEK_API_KEY=xxx，不会提交到 git）；
+# 再没有则交互式输入（不回显）。
+
+set -e
+cd "$(dirname "$0")/backend"
+
+PORT=8088
+
+load_key() {
+  if [ -n "${DEEPSEEK_API_KEY:-}" ]; then
+    return
+  fi
+  if [ -f "../.env.local" ]; then
+    # 只读取 DEEPSEEK_API_KEY 行，避免执行其他内容
+    export DEEPSEEK_API_KEY="$(grep -E '^DEEPSEEK_API_KEY=' ../.env.local | head -1 | cut -d= -f2-)"
+  fi
+  if [ -z "${DEEPSEEK_API_KEY:-}" ]; then
+    read -r -s -p "请输入 DEEPSEEK_API_KEY: " DEEPSEEK_API_KEY
+    echo
+    export DEEPSEEK_API_KEY
+  fi
+}
+
+case "${1:-start}" in
+  start)
+    if lsof -ti :"$PORT" >/dev/null 2>&1; then
+      echo "端口 $PORT 已被占用，当前监听进程："
+      lsof -i :"$PORT" | grep LISTEN || true
+      echo "如需重启，请先执行: ./start_server.sh stop"
+      exit 1
+    fi
+    load_key
+    echo "启动后端服务（http://127.0.0.1:$PORT）..."
+    exec python -m uvicorn app.main:app --host 127.0.0.1 --port "$PORT"
+    ;;
+  stop)
+    PIDS="$(lsof -ti :"$PORT" 2>/dev/null || true)"
+    if [ -z "$PIDS" ]; then
+      echo "端口 $PORT 无监听进程"
+      exit 0
+    fi
+    echo "停止监听 $PORT 的进程: $PIDS"
+    echo "$PIDS" | xargs kill
+    sleep 1
+    if lsof -ti :"$PORT" >/dev/null 2>&1; then
+      echo "仍有残留，强制结束"
+      echo "$PIDS" | xargs kill -9 2>/dev/null || true
+    fi
+    echo "已停止"
+    ;;
+  status)
+    echo "监听进程："
+    lsof -i :"$PORT" 2>/dev/null | grep LISTEN || echo "  无"
+    echo "接口状态："
+    curl -s "http://127.0.0.1:$PORT/api/task/status" || echo "  服务未响应"
+    echo
+    ;;
+  *)
+    echo "用法: $0 {start|stop|status}"
+    exit 1
+    ;;
+esac

@@ -12,8 +12,8 @@ if errorlevel 1 (
 
 echo [2/4] 打包后端...
 cd /d "%~dp0\..\backend"
-call E:\Miniconda3\Scripts\conda.bat activate E:\envs\boss_auto
-pyinstaller ..\build\boss_auto.spec --distpath ..\dist --workpath ..\build\temp --clean --noconfirm
+call E:\Miniconda3\Scripts\conda.bat activate E:\envs\douyin_comment_dm
+pyinstaller ..\build\douyin_comment_dm.spec --distpath ..\dist --workpath ..\build\temp --clean --noconfirm
 if errorlevel 1 (
     echo [ERROR] 后端打包失败
     exit /b 1
@@ -25,12 +25,12 @@ set "ISCC=C:\Users\q8775\AppData\Local\Programs\Inno Setup 6\ISCC.exe"
 if not exist "%ISCC%" set "ISCC=C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
 if not exist "%ISCC%" set "ISCC=C:\Program Files\Inno Setup 6\ISCC.exe"
 if exist "%ISCC%" (
-    "%ISCC%" boss_auto.iss
+    "%ISCC%" douyin_comment_dm.iss
     if errorlevel 1 (
         echo [ERROR] 安装包生成失败
         exit /b 1
     )
-    echo 安装包: %~dp0installer\BossAuto_Setup_3.3.9.exe
+    echo 安装包: %~dp0installer\DouyinCommentDM_Setup_3.3.9.exe
 ) else (
     echo [WARN] 未找到 Inno Setup，跳过安装包生成
     echo 可访问 https://jrsoftware.org/isdl.php 安装 Inno Setup 6
@@ -39,7 +39,7 @@ if exist "%ISCC%" (
 echo [4/4] 构建完成！
 echo.
 echo 产物位置:
-echo   可执行文件: %~dp0..\dist\BossAuto\BossAuto.exe
-echo   安装包:     %~dp0installer\BossAuto_Setup_3.3.9.exe
+echo   可执行文件: %~dp0..\dist\DouyinCommentDM\DouyinCommentDM.exe
+echo   安装包:     %~dp0installer\DouyinCommentDM_Setup_3.3.9.exe
 echo.
 pause

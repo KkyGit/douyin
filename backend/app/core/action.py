@@ -6,16 +6,16 @@
     - dry_run=True  : 仅记录日志 + time.sleep，不调用 pyautogui 真实操作
     - dry_run=False : 真实调用 pyautogui 操作屏幕
 
-对应方案第十二节「点击沟通/滚动翻页」环节。
+对应抖音评论私信流程中的「点击头像/私信按钮、滚动评论列表」环节。
 """
 from __future__ import annotations
 
-import ctypes
 import time
 from typing import Optional
 
 import pyautogui
 
+from app.core import platform as plat
 from app.utils.logger import get_logger, get_trace_logger
 
 logger = get_logger(__name__)
@@ -25,11 +25,7 @@ trace = get_trace_logger("action-trace")
 
 def _cursor_pos() -> tuple[int, int] | None:
     """读取当前真实鼠标位置（埋点用：验证点击是否落在目标坐标上）"""
-    import ctypes.wintypes
-    pt = ctypes.wintypes.POINT()
-    if _user32.GetCursorPos(ctypes.byref(pt)):
-        return pt.x, pt.y
-    return None
+    return plat.cursor_pos()
 
 
 def _trace_op(op: str, target: tuple[int, int] | None = None,
@@ -57,60 +53,48 @@ def _trace_op(op: str, target: tuple[int, int] | None = None,
 pyautogui.FAILSAFE = False
 pyautogui.PAUSE = 0.1
 
-# Win32 mouse_event 常量
-_MOUSEEVENTF_MOVE = 0x0001
-_MOUSEEVENTF_LEFTDOWN = 0x0002
-_MOUSEEVENTF_LEFTUP = 0x0004
-_MOUSEEVENTF_RIGHTDOWN = 0x0008
-_MOUSEEVENTF_RIGHTUP = 0x0010
-_MOUSEEVENTF_MIDDLEDOWN = 0x0020
-_MOUSEEVENTF_MIDDLEUP = 0x0040
-_MOUSEEVENTF_WHEEL = 0x0800
 
-_user32 = ctypes.windll.user32
+def _platform_click(x: int, y: int, button: str = "left", clicks: int = 1,
+                    interval: float = 0.1, pre_delay: Optional[float] = None) -> None:
+    """跨平台点击（内部含"按下前守卫"：等待期间鼠标被拖走则拉回）。
 
+    瞬移到目标后等 0.2s 再按下：让页面 hover 状态稳定、上层弹窗关闭动画
+    完成，避免点击被未就绪的浮层吞掉（私信面板弹出/关闭动画未结束时点击会落空）。
+    pre_delay 可覆盖该等待（抖音状态机流程页面稳定、按钮无悬浮依赖，可缩短到几十毫秒）。
 
-def _win32_click(x: int, y: int, button: str = "left", clicks: int = 1,
-                 interval: float = 0.1) -> None:
-    """多屏兼容的点击：用 SetCursorPos + mouse_event 绕过 pyautogui 坐标转换
-
-    瞬移到目标后等 0.2s 再按下：让页面 hover 状态稳定、上层弹窗
-    关闭动画完成，避免点击被未就绪的浮层吞掉（实测投递后弹窗残留
-    1 秒内点击下一卡片会落空 → 误点上一职位「继续沟通」→ 跳 chat）
-
-    按下前守卫：0.2s 等待期间鼠标若被用户/其他程序拖离目标
-    （历史案例：用户点停止后手在鼠标上，点击被拖走 delta 175px
-    → 假投递），SetCursorPos 拉回后再按下。
+    按下前守卫对应历史案例：用户点停止后手在鼠标上，点击被拖走 delta 175px
+    → 误点击。Win32/Mac 后端的 click() 都实现了 5px 拉回守卫。
     """
-    _user32.SetCursorPos(int(x), int(y))
-    time.sleep(0.2)
-    # 按下前守卫：等待期间鼠标被拖走则拉回（拉回到按下之间无 sleep，窗口极小）
+    plat.set_cursor_pos(int(x), int(y))
+    time.sleep(0.2 if pre_delay is None else max(0.0, float(pre_delay)))
     pos = _cursor_pos()
     if pos and (abs(pos[0] - int(x)) > 5 or abs(pos[1] - int(y)) > 5):
-        _user32.SetCursorPos(int(x), int(y))
-
-    if button == "left":
-        down, up = _MOUSEEVENTF_LEFTDOWN, _MOUSEEVENTF_LEFTUP
-    elif button == "right":
-        down, up = _MOUSEEVENTF_RIGHTDOWN, _MOUSEEVENTF_RIGHTUP
-    else:
-        down, up = _MOUSEEVENTF_MIDDLEDOWN, _MOUSEEVENTF_MIDDLEUP
-
-    for i in range(clicks):
-        _user32.mouse_event(down, 0, 0, 0, 0)
-        _user32.mouse_event(up, 0, 0, 0, 0)
-        if i < clicks - 1:
-            time.sleep(interval)
+        plat.set_cursor_pos(int(x), int(y))
+    plat.click(int(x), int(y), button=button, clicks=clicks, interval=interval)
 
 
-def _win32_move_to(x: int, y: int) -> None:
-    """多屏兼容的鼠标移动：SetCursorPos 瞬移（无动画轨迹）
+def _platform_move_to(x: int, y: int) -> None:
+    """跨平台瞬移（无动画轨迹，不触发沿途元素悬停）。"""
+    plat.set_cursor_pos(int(x), int(y))
 
-    瞬移一次 SetCursorPos 不产生中间轨迹坐标，鼠标不会"经过"沿途元素，
-    也就不会触发沿途下拉菜单等组件的 hover 悬停；
-    之前的动画插值移动会被浏览器逐点识别为经过，触发悬停下拉导致误点。
-    """
-    _user32.SetCursorPos(int(x), int(y))
+
+def _cmd_key_mac(keycode: int) -> None:
+    """macOS 发送带 Command 修饰符的按键（v=9, a=0）。"""
+    import Quartz
+
+    src = Quartz.CGEventSourceCreate(Quartz.kCGEventSourceStateHIDSystemState)
+    cmd = Quartz.kCGEventFlagMaskCommand
+    for down in (True, False):
+        ev = Quartz.CGEventCreateKeyboardEvent(src, keycode, down)
+        Quartz.CGEventSetFlags(ev, cmd)
+        Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
+        if down:
+            time.sleep(0.02)
+
+
+def _paste_mac() -> None:
+    """macOS 发送带 Command 修饰符的 Cmd+V（keycode 9 = v）。"""
+    _cmd_key_mac(9)
 
 # dry_run 模式下模拟操作耗时（秒）
 _DRY_RUN_OP_DELAY = 0.5
@@ -132,7 +116,8 @@ class ActionExecutor:
     # ----------------- 点击 -----------------
 
     def click(self, x: int, y: int, button: str = "left", clicks: int = 1,
-              interval: float = 0.1, description: str = "") -> bool:
+              interval: float = 0.1, description: str = "",
+              pre_delay: Optional[float] = None) -> bool:
         """在 (x, y) 点击
 
         Args:
@@ -154,7 +139,8 @@ class ActionExecutor:
             return True
 
         try:
-            _win32_click(x, y, button=button, clicks=clicks, interval=interval)
+            _platform_click(x, y, button=button, clicks=clicks, interval=interval,
+                            pre_delay=pre_delay)
             # 落点校验：点击后被拖走（用户手在鼠标上/其他程序抢）
             # delta>30px 判定点击无效，自动重试一次
             final_pos = _cursor_pos()
@@ -168,7 +154,8 @@ class ActionExecutor:
                 )
                 _trace_op("CLICK_DRIFT", (int(x), int(y)), desc,
                           actual_pos=final_pos, button=button, clicks=clicks)
-                _win32_click(x, y, button=button, clicks=clicks, interval=interval)
+                _platform_click(x, y, button=button, clicks=clicks, interval=interval,
+                                pre_delay=pre_delay)
                 final_pos = _cursor_pos()
                 drifted = final_pos and (
                     abs(final_pos[0] - int(x)) > 30 or abs(final_pos[1] - int(y)) > 30
@@ -207,7 +194,7 @@ class ActionExecutor:
             time.sleep(_DRY_RUN_OP_DELAY)
             return True
         try:
-            _win32_move_to(x, y)
+            _platform_move_to(x, y)
             logger.info("移动: %s", desc)
             _trace_op("MOVE", (int(x), int(y)), desc)
             return True
@@ -239,13 +226,11 @@ class ActionExecutor:
             return True
 
         try:
-            # 多屏兼容：先移动到目标位置，再用 win32 mouse_event 滚动
-            if x is not None and y is not None:
-                _win32_move_to(int(x), int(y))
-                time.sleep(0.05)
-            # mouse_event 的 dwData: 正=向上, 负=向下, WHEEL_DELTA=120
-            wheel_delta = int(clicks) * 120
-            _user32.mouse_event(_MOUSEEVENTF_WHEEL, 0, 0, wheel_delta, 0)
+            # 跨平台滚动：先移动到目标位置，再滚动
+            # 正=向上, 负=向下，与平台层语义一致
+            plat.scroll(int(clicks),
+                        x=int(x) if x is not None else None,
+                        y=int(y) if y is not None else None)
             logger.info("滚动: %s", desc)
             _trace_op(
                 "SCROLL", (int(x), int(y)) if x is not None and y is not None else None,
@@ -316,13 +301,42 @@ class ActionExecutor:
         try:
             import pyperclip
             pyperclip.copy(text)
-            # Ctrl+V 粘贴
-            pyautogui.hotkey("ctrl", "v")
+            if plat.IS_MAC:
+                # pyautogui.hotkey('command','v') 在 macOS 上发出的 v 键事件不带 Command 标志，
+                # 实测会只输入字母 v；改用 Quartz 显式带 kCGEventFlagMaskCommand 发送 Cmd+V
+                try:
+                    _paste_mac()
+                except Exception:
+                    pyautogui.hotkey("command", "v")
+            else:
+                pyautogui.hotkey("ctrl", "v")
             logger.info("中文输入: %s", desc)
             self.type_count += len(text)
             return True
         except Exception as e:
             logger.error("中文输入失败 %s: %s", desc, e)
+            return False
+
+    def clear_input(self, description: str = "") -> bool:
+        """清空当前输入框内容（全选 + 删除），避免旧关键词残留导致拼接。"""
+        desc = description or "清空输入框"
+        if self.dry_run:
+            logger.info("[DRY-RUN] 清空输入: %s", desc)
+            return True
+        try:
+            if plat.IS_MAC:
+                try:
+                    _cmd_key_mac(0)  # Cmd+A
+                except Exception:
+                    pyautogui.hotkey("command", "a")
+            else:
+                pyautogui.hotkey("ctrl", "a")
+            time.sleep(0.05)
+            self.press_key("backspace", description=f"{desc}-删除")
+            logger.info("清空输入: %s", desc)
+            return True
+        except Exception as e:
+            logger.error("清空输入失败 %s: %s", desc, e)
             return False
 
     # ----------------- 按键 -----------------

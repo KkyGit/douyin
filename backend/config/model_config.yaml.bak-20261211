@@ -1,0 +1,19 @@
+vlm:
+  mode: ollama
+  ollama_url: http://localhost:11434
+  ollama_model: qwen3-vl:8b
+  remote_url: ''
+  remote_api_key: ''
+  remote_model: ''
+  timeout: 60
+  max_retries: 2
+ocr:
+  mode: ollama
+  ollama_url: http://localhost:11434
+  ollama_model: qwen3-vl:8b
+  remote_url: asdfasdf
+  remote_api_key: asdfasdfasdf
+  remote_model: ''
+  tesseract_cmd: ''
+  tesseract_lang: chi_sim+eng
+  timeout: 90

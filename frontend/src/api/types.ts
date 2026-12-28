@@ -1,130 +1,155 @@
-// API 响应类型定义
-
-// ----------------- 投递记录 / 统计 -----------------
-
-export interface JobRecord {
-  id: number
-  company_name: string
-  job_title: string
-  salary: string
-  city: string
-  job_score: number | null
-  score_reasons: string | null
-  apply_time: string
-  status: 'applied' | 'skipped' | 'failed'
-  skip_reason?: string | null
-}
-
-export interface DailyStats {
-  date: string
-  total_scanned: number
-  total_applied: number
-  total_skipped: number
-  blacklist_skipped: number
-  duplicate_skipped: number
-  low_score_skipped: number
-  limit_reached: boolean
-  start_time: string | null
-  end_time: string | null
-}
+// API 响应类型定义（抖音评论头像点击 + 私信维度）
 
 // ----------------- 配置 -----------------
 
-export interface Keyword {
-  keyword: string
-  weight: number
-  mode?: 'boost' | 'penalty' | 'exclude'
+export interface DouyinWaitConfig {
+  after_click: number
+  after_open_comments: number
+  after_avatar: number
+  after_private_msg: number
+  after_send: number
+  after_next_video: number
+  inbox_settle: number
 }
 
-export interface ScoringConfig {
-  base_score: number
-  threshold: number
-  required_keywords?: string[]
-  positive_keywords: Keyword[]
-  negative_keywords: Keyword[]
+export interface DouyinCrop {
+  x?: number
+  y?: number
+  width?: number
+  height?: number
+  left?: number
+  top?: number
+  right?: number
+  bottom?: number
 }
 
-export interface DeliveryConfig {
+/** 截流获客话术模板 */
+export interface MessageTemplate {
+  name: string
+  text: string
+}
+
+/** 主页身份筛选（排除同行）：每项独立开关 + 可配置阈值，严格大于阈值才算通过 */
+export interface ProfileFilterConfig {
+  works_enabled: boolean
+  works_min: number
+  following_enabled: boolean
+  following_min: number
+  followers_enabled: boolean
+  followers_min: number
+  likes_enabled: boolean
+  likes_min: number
+  douyin_id_enabled: boolean
+  douyin_id_min_len: number
+  /** 第一个作品发布日期需严格晚于该日期（YYYY-MM-DD） */
+  video_date_enabled: boolean
+  video_date_min: string
+}
+
+export interface DouyinConfig {
+  message: string
+  /** 默认搜索关键词；启动时可修改或清空 */
+  search_keyword: string
   daily_limit: number
   dedup_days: number
-  batch_size: number
-  batch_interval_min: number
-  batch_interval_max: number
-  salary_min: number
-  salary_max: number
-  include_headhunter?: boolean
-  include_agent?: boolean
-  /** 期望地区，每项为省市区路径：[省, 市] 或 [省, 市, 区] */
-  preferred_locations?: string[][]
-}
-
-export interface Preset {
-  name: string
-  description?: string
-  positive: Keyword[]
-  negative: Keyword[]
-}
-
-export interface ResumeConfig {
-  directory: string
-  selected_file: string
+  max_iterations: number
+  click_jitter: number
+  click_delay: number
+  front_throttle: number
+  scroll_clicks: number
+  users_per_video: number
+  next_video_scroll_clicks: number
+  /** 「点头像 → 返回评论区点下一个」周期节奏开关 */
+  cycle_enabled: boolean
+  /** 周期随机时长下限（秒） */
+  cycle_min_seconds: number
+  /** 周期随机时长上限（秒） */
+  cycle_max_seconds: number
+  wait: DouyinWaitConfig
+  crop?: DouyinCrop
+  /** 意向关键词，命中任一/all 才私信；空数组表示不过滤 */
+  intent_keywords: string[]
+  /** 排除关键词，命中任一直接跳过 */
+  exclude_intent_keywords: string[]
+  /** 意向关键词匹配模式 */
+  intent_match_mode: 'any' | 'all'
+  /** 截流话术模板列表 */
+  templates: MessageTemplate[]
+  /** 话术模板选取策略 */
+  template_strategy: 'round_robin' | 'random'
+  /** 主页身份筛选（排除同行） */
+  profile_filter: ProfileFilterConfig
 }
 
 export interface FullConfig {
-  scoring: ScoringConfig
-  delivery: DeliveryConfig
-  presets?: Record<string, Preset>
+  app?: {
+    version?: string
+  }
+  douyin: DouyinConfig
 }
 
-// ----------------- 评分预览 -----------------
+// ----------------- 统计 -----------------
 
-export interface ScorePreviewRequest {
-  job_title: string
-  job_desc?: string
-  company?: string
-  tags?: string[]
+export interface DouyinTodayStats {
+  date: string
+  clicked_count: number
+  sent_count: number
+  unique_users: number
+  scanned_count: number
+  duplicate_skipped: number
+  mismatch_skipped: number
+  failed_skipped: number
+  total_skipped: number
+  limit_reached: boolean
+  daily_limit: number
+  start_time: string | null
+  end_time: string | null
+  /** 意向不符跳过的评论数 */
+  intent_skipped: number
+  /** 主页身份不符跳过的用户数 */
+  profile_filter_skipped: number
+  /** 已回复数 */
+  replied_count: number
+  /** 已转化数 */
+  converted_count: number
 }
 
-export interface ScoreResult {
-  score: number
-  should_apply: boolean
-  reasons: string[]
-  excluded: boolean
-  excluded_by: string | null
-  base_score: number
-  threshold: number
-}
-
-export interface FilterResult {
-  should_skip: boolean
+export interface DouyinEvent {
+  id: number
+  /** 执行该次操作的账号标识 */
+  account?: string | null
+  username: string
+  avatar_x: number
+  avatar_y: number
+  comment_text: string
+  source: string
+  status: 'clicked' | 'sent' | 'skipped' | 'failed'
   skip_reason: string | null
-  matched_keyword: string | null
+  clicked_at: string | null
+  sent_content: string | null
+  panel_username: string | null
+  sent_at: string | null
+  message_status: string | null
+  /** 来源视频序号 */
+  video_index: number | null
+  /** 命中的意向关键词 */
+  intent_keyword: string | null
+  /** 使用的话术模板名 */
+  template_name: string | null
+  /** 是否已回复 */
+  replied: boolean | null
+  /** 是否已转化 */
+  converted: boolean | null
+  /** 转化备注 */
+  conversion_note: string | null
+  /** 转化信息更新时间 */
+  updated_at: string | null
 }
 
-export interface ScorePreviewResponse {
-  input: ScorePreviewRequest
-  score: ScoreResult
-  filter: FilterResult
-  should_apply: boolean
-  decision: string
-}
-
-// ----------------- 前置检测 -----------------
-
-export interface PreflightResult {
-  passed: boolean
-  checked_at: string
-  vlm_mode: string
-  browser_running: boolean
-  on_boss_page: boolean
-  logged_in: boolean | null
-  resume_uploaded: boolean | null
-  resume_completeness: string
-  has_direction: boolean | null
-  window_title: string | null
-  screenshot_path: string | null
-  errors: string[]
-  warnings: string[]
+export interface ConversionUpdatePayload {
+  replied?: boolean | null
+  converted?: boolean | null
+  note?: string | null
 }
 
 // ----------------- 任务 -----------------
@@ -132,20 +157,41 @@ export interface PreflightResult {
 export interface TaskStartRequest {
   dry_run: boolean
   max_iterations?: number
+  /** 私信内容，留空用后端配置的 douyin.message */
+  message?: string
+  /** 启动前先在抖音检索的关键词，留空则直接处理当前视频流 */
+  search_keyword?: string
+  /** 当前运行的抖音账号标识（必填，去重与今日上限按账号隔离） */
+  account: string
 }
 
 export interface TaskStats {
   iterations: number
-  total_scanned: number
-  total_applied: number
-  total_skipped: number
-  blacklist_skipped: number
+  clicked_count: number
+  sent_count: number
+  scanned_count: number
   duplicate_skipped: number
-  low_score_skipped: number
-  excluded_skipped: number
-  headhunter_skipped?: number
-  agent_skipped?: number
-  city_skipped?: number
+  mismatch_skipped: number
+  failed_skipped: number
+  no_position_skipped: number
+  total_skipped: number
+  unique_users: number
+  video_index: number
+  videos_switched: number
+  /** 误点/异常页面自动纠正次数 */
+  recovered_count: number
+  current_video_processed: number
+  users_per_video: number
+  /** sent_count 兼容别名 */
+  total_applied: number
+  /** 意向不符跳过的评论数 */
+  intent_skipped: number
+  /** 主页身份不符跳过的用户数 */
+  profile_filter_skipped: number
+  /** 已回复数 */
+  replied_count: number
+  /** 已转化数 */
+  converted_count: number
 }
 
 export interface ActionStats {
@@ -157,24 +203,21 @@ export interface ActionStats {
 }
 
 export interface Decision {
-  iteration: number
-  idx: number
-  company: string
-  title: string
-  action: 'applied' | 'skipped'
-  score?: number | null
+  username: string
+  message: string
+  status: 'clicked' | 'sent' | 'skipped' | 'failed'
+  action?: string
+  reason: string
+  skip_reason?: string | null
   reasons?: string[]
-  skip_reason?: string
-  matched?: string | null
 }
 
 export type TaskState = 'idle' | 'running' | 'stopping' | 'completed' | 'failed'
 
-// 拟投计划条目（悬浮窗列表渲染，投递过程实时更新状态）
+/** 评论处理计划条目（悬浮窗列表渲染，运行过程实时更新状态） */
 export interface PlanItem {
-  company: string
-  title: string
-  status: 'pending' | 'applying' | 'applied' | 'skipped' | 'failed'
+  username: string
+  status: 'pending' | 'applying' | 'clicked' | 'applied' | 'sent' | 'skipped' | 'failed'
   reason?: string
 }
 
@@ -185,7 +228,6 @@ export interface TaskStatus {
   ended_at: string | null
   error: string | null
   stats: TaskStats | null
-  last_jobs_count: number
   last_decisions: Decision[]
   action_stats: ActionStats | null
   vlm_mode: string
@@ -193,6 +235,7 @@ export interface TaskStatus {
   current_step?: string
   current_plan?: PlanItem[]
   message?: string
+  daily_limit?: number
 }
 
 // ----------------- 模型配置 -----------------

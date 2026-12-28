@@ -18,7 +18,7 @@ export const useTaskStore = defineStore('task', () => {
   // 终端进度日志：每次 current_step 变化时追加一条
   const stepLog = ref<Array<{ time: string; step: string }>>([])
   const lastStep = ref<string>('')
-  // 本轮拟投计划（悬浮窗列表）：识别完成后立即填充，投递过程实时更新状态
+  // 本轮评论处理计划（悬浮窗列表）：识别后立即填充，运行过程实时更新状态
   const plan = ref<PlanItem[]>([])
   // 悬浮窗模式：true 时窗口缩小为仅终端浮窗
   const floating = ref(false)
@@ -35,10 +35,11 @@ export const useTaskStore = defineStore('task', () => {
   )
   const progressPercent = computed(() => {
     if (!status.value?.stats) return 0
-    const applied = status.value.stats.total_applied || 0
-    const limit = configStore.config?.delivery.daily_limit ?? 80
+    const stats = status.value.stats
+    const sent = stats.sent_count ?? stats.total_applied ?? 0
+    const limit = configStore.config?.douyin.daily_limit ?? 80
     if (limit <= 0) return 0
-    return Math.min(100, Math.round((applied / limit) * 100))
+    return Math.min(100, Math.round((sent / limit) * 100))
   })
 
   // ----------------- actions -----------------
@@ -48,7 +49,7 @@ export const useTaskStore = defineStore('task', () => {
     try {
       status.value = await taskApi.getTaskStatus()
       error.value = null
-      // 拟投计划：整体替换（后端每次投递动作都会更新状态）
+      // 评论处理计划：整体替换（后端每次处理动作都会更新状态）
       plan.value = status.value?.current_plan || []
       // 检测 current_step 变化，追加到终端日志
       const step = status.value?.current_step
@@ -90,8 +91,7 @@ export const useTaskStore = defineStore('task', () => {
     starting.value = false
     startPolling()
     await refreshStatus()
-    // 自动进入悬浮窗模式
-    await enterFloating()
+    // 启动后保持当前页面，不自动进入悬浮监控模式
     return true
   }
 

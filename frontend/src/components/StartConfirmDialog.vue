@@ -4,6 +4,7 @@ import { computed } from 'vue'
 const props = defineProps<{
   modelValue: boolean
 }>()
+
 const emit = defineEmits<{
   'update:modelValue': [value: boolean]
   'confirm': []
@@ -29,36 +30,24 @@ function handleCancel() {
 <template>
   <el-dialog
     v-model="dialogVisible"
-    title="🚀 启动投递前确认"
+    title="🚀 启动抖音评论私信前确认"
     width="560px"
     :close-on-click-modal="false"
     align-center
   >
     <el-alert type="warning" :closable="false" show-icon style="margin-bottom: 16px">
       <template #title>
-        请确保已完成以下准备，否则投递会失败
+        请确保抖音已登录，否则私信会失败
       </template>
     </el-alert>
 
     <div class="check-list">
       <h4>📋 启动前检查清单</h4>
       <ol class="check-items">
-        <li>
-          <strong>打开 Boss 直聘网页版并登录</strong>
-          <div class="check-link">
-            <el-link
-              href="https://www.zhipin.com/web/geek/jobs"
-              target="_blank"
-              type="primary"
-              :underline="false"
-            >
-              https://www.zhipin.com/web/geek/jobs
-            </el-link>
-          </div>
-        </li>
-        <li><strong>导航到职位列表页</strong>（上方链接已指向职位页）</li>
-        <li><strong>浏览器窗口最大化</strong>，职位列表正常显示</li>
-        <li><strong>已完成按钮坐标校准</strong>（首次使用需校准，设置页可重新校准）</li>
+        <li><strong>打开抖音电脑版客户端并登录</strong></li>
+        <li><strong>停在视频流界面，评论可打开</strong>（视频右侧可见评论图标）</li>
+        <li><strong>抖音窗口保持可见</strong>，不要最小化</li>
+        <li><strong>运行中请勿切换窗口或操作鼠标</strong>，以免点击错位</li>
       </ol>
     </div>
 
@@ -67,16 +56,16 @@ function handleCancel() {
     <div class="tips">
       <p>💡 <strong>提示：</strong></p>
       <ul>
-        <li>投递过程中请勿移动鼠标或切换浏览器窗口</li>
-        <li>如遇 Boss 弹窗，系统会自动处理「留在此页」</li>
-        <li>可在监控页随时停止任务</li>
+        <li>流程：打开评论区 → 逐个点头像进主页 → 点私信 → 发送内容 → 返回继续</li>
+        <li>已私信过的用户会自动去重跳过，每日上限到达后自动停止</li>
+        <li>过程中可在控制台查看状态并停止；后台会自动前置抖音窗口</li>
       </ul>
     </div>
 
     <template #footer>
       <el-button @click="handleCancel">取消</el-button>
       <el-button type="primary" size="large" @click="handleConfirm">
-        🚀 我已准备就绪，开始投递
+        🚀 我已准备就绪，开始私信
       </el-button>
     </template>
   </el-dialog>
@@ -99,11 +88,6 @@ function handleCancel() {
 
 .check-items li {
   margin-bottom: 8px;
-}
-
-.check-link {
-  margin-top: 4px;
-  padding-left: 4px;
 }
 
 .tips {

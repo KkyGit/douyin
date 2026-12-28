@@ -5,6 +5,7 @@ __pycache__/
 *.pyd
 *.egg-info/
 .env
+.env.local
 .venv/
 
 # Node
@@ -35,6 +36,7 @@ build/installer/
 build/pyinstaller/
 build/pyinstaller_work/
 build/temp/
+build/temp_macos/
 backend/build/
 backend/dist/
 *.spec.bak

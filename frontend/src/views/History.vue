@@ -2,86 +2,105 @@
 import { computed, onMounted, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { Refresh, Search, ArrowLeft } from '@element-plus/icons-vue'
-import { getApplications } from '@/api/stats'
-import type { JobRecord } from '@/api/types'
+import { getEvents, updateConversion } from '@/api/stats'
+import type { ConversionUpdatePayload, DouyinEvent } from '@/api/types'
 import { formatTime } from '@/utils/format'
 
-type StatusFilter = '' | 'applied' | 'skipped' | 'failed'
+type StatusFilter = '' | DouyinEvent['status']
 
 const statusOptions: { label: string; value: StatusFilter }[] = [
   { label: '全部状态', value: '' },
-  { label: '已投递', value: 'applied' },
+  { label: '已点头像', value: 'clicked' },
+  { label: '已发私信', value: 'sent' },
   { label: '已跳过', value: 'skipped' },
   { label: '失败', value: 'failed' },
 ]
 
 const statusMeta: Record<
-  JobRecord['status'],
-  { label: string; type: 'success' | 'info' | 'danger' }
+  DouyinEvent['status'],
+  { label: string; type: 'success' | 'info' | 'danger' | 'warning' }
 > = {
-  applied: { label: '已投递', type: 'success' },
+  clicked: { label: '已点头像', type: 'warning' },
+  sent: { label: '已发私信', type: 'success' },
   skipped: { label: '已跳过', type: 'info' },
   failed: { label: '失败', type: 'danger' },
 }
 
-const items = ref<JobRecord[]>([])
+const items = ref<DouyinEvent[]>([])
 const total = ref(0)
 const loading = ref(false)
 let loadSeq = 0
 
 const filterStatus = ref<StatusFilter>('')
 const filterDate = ref<string>('')
+const filterUsername = ref('')
+const filterIntentOnly = ref(false)
+const filterVideoIndex = ref('')
 
 const page = ref(1)
 const pageSize = ref(20)
 
 const drawerVisible = ref(false)
-const current = ref<JobRecord | null>(null)
+const current = ref<DouyinEvent | null>(null)
 
-const hasFilter = computed(() => filterStatus.value !== '' || filterDate.value !== '')
+// 转化标记弹窗
+const conversionVisible = ref(false)
+const conversionSaving = ref(false)
+const conversionTarget = ref<DouyinEvent | null>(null)
+const conversionForm = ref({ replied: false, converted: false, note: '' })
 
-function statusMetaOf(status: string): { label: string; type: 'success' | 'info' | 'danger' } {
-  return statusMeta[status as JobRecord['status']] ?? { label: status, type: 'info' }
-}
-
-function parseReasons(raw: string | null): string[] {
-  if (!raw) return []
-  try {
-    const parsed = JSON.parse(raw)
-    if (Array.isArray(parsed)) {
-      return parsed.filter((x): x is string => typeof x === 'string')
-    }
-    if (typeof parsed === 'string') return [parsed]
-  } catch {
-    // 非 JSON，按分隔符兜底
-    return raw
-      .split(/[;,，；\n]/)
-      .map((s) => s.trim())
-      .filter(Boolean)
-  }
-  return []
-}
-
-const currentReasons = computed(() =>
-  current.value ? parseReasons(current.value.score_reasons) : [],
+const hasFilter = computed(
+  () =>
+    filterStatus.value !== '' ||
+    filterDate.value !== '' ||
+    filterUsername.value !== '' ||
+    filterIntentOnly.value ||
+    filterVideoIndex.value !== '',
 )
+
+function videoLabel(index: number | null | undefined): string {
+  return index === null || index === undefined ? '-' : `视频#${index}`
+}
+
+function boolTagType(value: boolean | null): 'success' | 'warning' | 'info' {
+  if (value === true) return 'success'
+  if (value === false) return 'warning'
+  return 'info'
+}
+
+function boolTagLabel(value: boolean | null, yes: string, no: string): string {
+  if (value === true) return yes
+  if (value === false) return no
+  return '未记录'
+}
+
+function statusMetaOf(status: string): { label: string; type: 'success' | 'info' | 'danger' | 'warning' } {
+  return statusMeta[status as DouyinEvent['status']] ?? { label: status, type: 'info' }
+}
 
 async function load() {
   const seq = ++loadSeq
   loading.value = true
   try {
-    const res = await getApplications({
+    const parsedVideoIndex = Number(filterVideoIndex.value)
+    const res = await getEvents({
       limit: pageSize.value,
       offset: (page.value - 1) * pageSize.value,
       status: filterStatus.value || undefined,
       date: filterDate.value || undefined,
+      username: filterUsername.value || undefined,
+      intent_only: filterIntentOnly.value || undefined,
+      video_index:
+        filterVideoIndex.value && Number.isFinite(parsedVideoIndex)
+          ? parsedVideoIndex
+          : undefined,
     })
     if (seq !== loadSeq) return
     items.value = res.items
     total.value = res.total
   } catch (e) {
     if (seq !== loadSeq) return
-    ElMessage.error((e as Error)?.message || '加载投递历史失败')
+    ElMessage.error((e as Error)?.message || '加载私信历史失败')
   } finally {
     if (seq === loadSeq) loading.value = false
   }
@@ -95,6 +114,9 @@ function handleSearch() {
 function handleReset() {
   filterStatus.value = ''
   filterDate.value = ''
+  filterUsername.value = ''
+  filterIntentOnly.value = false
+  filterVideoIndex.value = ''
   page.value = 1
   load()
 }
@@ -110,13 +132,48 @@ function handleSizeChange(s: number) {
   load()
 }
 
-function openDetail(row: JobRecord) {
+function openDetail(row: DouyinEvent) {
   current.value = row
   drawerVisible.value = true
 }
 
 function closeDetail() {
   drawerVisible.value = false
+}
+
+function avatarCoord(row: DouyinEvent): string {
+  if (row.avatar_x === null || row.avatar_x === undefined) return '-'
+  return `(${row.avatar_x}, ${row.avatar_y})`
+}
+
+function openConversion(row: DouyinEvent) {
+  conversionTarget.value = row
+  conversionForm.value = {
+    replied: row.replied ?? false,
+    converted: row.converted ?? false,
+    note: row.conversion_note ?? '',
+  }
+  conversionVisible.value = true
+}
+
+async function saveConversion() {
+  if (!conversionTarget.value) return
+  conversionSaving.value = true
+  try {
+    const payload: ConversionUpdatePayload = {
+      replied: conversionForm.value.replied,
+      converted: conversionForm.value.converted,
+      note: conversionForm.value.note.trim() || null,
+    }
+    await updateConversion(conversionTarget.value.id, payload)
+    ElMessage.success('转化信息已更新')
+    conversionVisible.value = false
+    await load()
+  } catch (e) {
+    ElMessage.error((e as Error)?.message || '更新转化信息失败')
+  } finally {
+    conversionSaving.value = false
+  }
 }
 
 onMounted(() => {
@@ -152,6 +209,34 @@ onMounted(() => {
             @change="handleSearch"
           />
         </div>
+        <div class="filter-item">
+          <span class="filter-label">昵称</span>
+          <el-input
+            v-model="filterUsername"
+            placeholder="点击昵称"
+            clearable
+            style="width: 160px"
+            @keyup.enter="handleSearch"
+            @clear="handleSearch"
+          />
+        </div>
+        <div class="filter-item">
+          <span class="filter-label">来源视频序号</span>
+          <el-input
+            v-model="filterVideoIndex"
+            type="number"
+            min="1"
+            placeholder="如 1"
+            clearable
+            style="width: 130px"
+            @keyup.enter="handleSearch"
+            @clear="handleSearch"
+          />
+        </div>
+        <div class="filter-item">
+          <el-switch v-model="filterIntentOnly" @change="handleSearch" />
+          <span class="filter-label">仅看意向用户</span>
+        </div>
         <el-button type="primary" :icon="Search" @click="handleSearch">查询</el-button>
         <el-button :icon="Refresh" @click="handleReset" :disabled="!hasFilter">重置</el-button>
         <div class="filter-actions">
@@ -167,35 +252,75 @@ onMounted(() => {
         :data="items"
         stripe
         style="width: 100%"
-        empty-text="暂无投递记录"
+        empty-text="暂无私信记录"
       >
         <el-table-column label="时间" width="170">
           <template #default="{ row }">
-            {{ row.apply_time ? formatTime(row.apply_time) : '-' }}
+            {{ row.clicked_at ? formatTime(row.clicked_at) : '-' }}
           </template>
         </el-table-column>
-        <el-table-column prop="company_name" label="公司" min-width="160" show-overflow-tooltip />
-        <el-table-column prop="job_title" label="职位" min-width="200" show-overflow-tooltip />
-        <el-table-column prop="city" label="城市" width="100" />
-        <el-table-column prop="salary" label="薪资" width="140" show-overflow-tooltip />
-        <el-table-column label="评分" width="90" align="center">
+        <el-table-column prop="account" label="账号" width="120" show-overflow-tooltip>
+          <template #default="{ row }">{{ row.account || '-' }}</template>
+        </el-table-column>
+        <el-table-column prop="username" label="点击昵称" min-width="140" show-overflow-tooltip />
+        <el-table-column label="头像坐标" width="130">
           <template #default="{ row }">
-            <span v-if="row.job_score !== null && row.job_score !== undefined" class="score-cell">
-              {{ row.job_score }}
-            </span>
+            {{ avatarCoord(row) }}
+          </template>
+        </el-table-column>
+        <el-table-column prop="comment_text" label="评论内容" min-width="180" show-overflow-tooltip />
+        <el-table-column label="来源视频" width="110" align="center">
+          <template #default="{ row }">
+            {{ videoLabel(row.video_index) }}
+          </template>
+        </el-table-column>
+        <el-table-column label="命中词" width="120" show-overflow-tooltip>
+          <template #default="{ row }">
+            <el-tag v-if="row.intent_keyword" type="success" size="small">
+              {{ row.intent_keyword }}
+            </el-tag>
             <span v-else class="text-muted">-</span>
           </template>
         </el-table-column>
-        <el-table-column label="状态" width="100" align="center">
+        <el-table-column label="话术" width="120" show-overflow-tooltip>
+          <template #default="{ row }">
+            {{ row.template_name || '-' }}
+          </template>
+        </el-table-column>
+        <el-table-column label="回复状态" width="100" align="center">
+          <template #default="{ row }">
+            <el-tag :type="boolTagType(row.replied)" size="small">
+              {{ boolTagLabel(row.replied, '已回复', '未回复') }}
+            </el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="转化状态" width="100" align="center">
+          <template #default="{ row }">
+            <el-tag :type="boolTagType(row.converted)" size="small">
+              {{ boolTagLabel(row.converted, '已转化', '未转化') }}
+            </el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="状态" width="110" align="center">
           <template #default="{ row }">
             <el-tag :type="statusMetaOf(row.status).type" size="small">
               {{ statusMetaOf(row.status).label }}
             </el-tag>
           </template>
         </el-table-column>
-        <el-table-column label="操作" width="100" align="center" fixed="right">
+        <el-table-column label="发送内容 / 原因" min-width="180" show-overflow-tooltip>
+          <template #default="{ row }">
+            <span v-if="row.sent_content" class="sent-content">{{ row.sent_content }}</span>
+            <span v-else-if="row.skip_reason" class="skip-cell">{{ row.skip_reason }}</span>
+            <span v-else class="text-muted">-</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="操作" width="160" align="center" fixed="right">
           <template #default="{ row }">
             <el-button link type="primary" size="small" @click="openDetail(row)">详情</el-button>
+            <el-button link type="success" size="small" @click="openConversion(row)">
+              标记转化
+            </el-button>
           </template>
         </el-table-column>
       </el-table>
@@ -217,49 +342,91 @@ onMounted(() => {
     <!-- 详情抽屉 -->
     <el-drawer
       v-model="drawerVisible"
-      title="投递记录详情"
+      title="评论点击 / 私信记录详情"
       direction="rtl"
       size="480px"
       :before-close="closeDetail"
     >
       <div v-if="current" class="detail-content">
         <el-descriptions :column="1" border>
-          <el-descriptions-item label="公司">{{ current.company_name }}</el-descriptions-item>
-          <el-descriptions-item label="职位">{{ current.job_title }}</el-descriptions-item>
-          <el-descriptions-item label="城市">{{ current.city || '-' }}</el-descriptions-item>
-          <el-descriptions-item label="薪资">{{ current.salary || '-' }}</el-descriptions-item>
-          <el-descriptions-item label="评分">
-            <span v-if="current.job_score !== null && current.job_score !== undefined">
-              {{ current.job_score }}
-            </span>
-            <span v-else class="text-muted">-</span>
+          <el-descriptions-item label="点击昵称">{{ current.username || '-' }}</el-descriptions-item>
+          <el-descriptions-item label="面板昵称">{{ current.panel_username || '-' }}</el-descriptions-item>
+          <el-descriptions-item label="头像坐标">{{ avatarCoord(current) }}</el-descriptions-item>
+          <el-descriptions-item label="评论内容">{{ current.comment_text || '-' }}</el-descriptions-item>
+          <el-descriptions-item label="来源">{{ current.source || '-' }}</el-descriptions-item>
+          <el-descriptions-item label="来源视频">{{ videoLabel(current.video_index) }}</el-descriptions-item>
+          <el-descriptions-item label="命中词">{{ current.intent_keyword || '-' }}</el-descriptions-item>
+          <el-descriptions-item label="话术名">{{ current.template_name || '-' }}</el-descriptions-item>
+          <el-descriptions-item label="回复状态">
+            <el-tag :type="boolTagType(current.replied)" size="small">
+              {{ boolTagLabel(current.replied, '已回复', '未回复') }}
+            </el-tag>
+          </el-descriptions-item>
+          <el-descriptions-item label="转化状态">
+            <el-tag :type="boolTagType(current.converted)" size="small">
+              {{ boolTagLabel(current.converted, '已转化', '未转化') }}
+            </el-tag>
+          </el-descriptions-item>
+          <el-descriptions-item label="转化备注">{{ current.conversion_note || '-' }}</el-descriptions-item>
+          <el-descriptions-item label="更新时间">
+            {{ current.updated_at ? formatTime(current.updated_at) : '-' }}
           </el-descriptions-item>
           <el-descriptions-item label="状态">
             <el-tag :type="statusMetaOf(current.status).type" size="small">
               {{ statusMetaOf(current.status).label }}
             </el-tag>
           </el-descriptions-item>
-          <el-descriptions-item label="投递时间">
-            {{ current.apply_time ? formatTime(current.apply_time) : '-' }}
+          <el-descriptions-item label="点击时间">
+            {{ current.clicked_at ? formatTime(current.clicked_at) : '-' }}
           </el-descriptions-item>
+          <el-descriptions-item label="发送内容">{{ current.sent_content || '-' }}</el-descriptions-item>
+          <el-descriptions-item label="发送时间">
+            {{ current.sent_at ? formatTime(current.sent_at) : '-' }}
+          </el-descriptions-item>
+          <el-descriptions-item label="消息状态">{{ current.message_status || '-' }}</el-descriptions-item>
           <el-descriptions-item v-if="current.skip_reason" label="跳过原因">
             <span class="skip-reason">{{ current.skip_reason }}</span>
           </el-descriptions-item>
         </el-descriptions>
 
-        <div v-if="currentReasons.length" class="reasons-block">
-          <div class="reasons-title">评分理由</div>
-          <ul class="reasons-list">
-            <li v-for="(r, i) in currentReasons" :key="i">{{ r }}</li>
-          </ul>
-        </div>
-        <div v-else class="reasons-empty">
-          <el-text type="info" size="small">无评分理由记录</el-text>
-        </div>
-
         <el-button class="detail-close" :icon="ArrowLeft" @click="closeDetail">关闭</el-button>
       </div>
     </el-drawer>
+
+    <!-- 转化标记弹窗 -->
+    <el-dialog
+      v-model="conversionVisible"
+      title="标记转化"
+      width="480px"
+      :close-on-click-modal="false"
+    >
+      <div v-if="conversionTarget" class="conversion-hint">
+        目标用户：<b>{{ conversionTarget.username || '-' }}</b>
+        <span class="text-muted">（{{ videoLabel(conversionTarget.video_index) }}）</span>
+      </div>
+      <el-form label-width="90px">
+        <el-form-item label="已回复">
+          <el-switch v-model="conversionForm.replied" />
+        </el-form-item>
+        <el-form-item label="已转化">
+          <el-switch v-model="conversionForm.converted" />
+        </el-form-item>
+        <el-form-item label="备注">
+          <el-input
+            v-model="conversionForm.note"
+            type="textarea"
+            :rows="3"
+            placeholder="可记录转化渠道、金额等备注"
+          />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="conversionVisible = false">取消</el-button>
+        <el-button type="primary" :loading="conversionSaving" @click="saveConversion">
+          保存
+        </el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -303,9 +470,12 @@ onMounted(() => {
   justify-content: flex-end;
 }
 
-.score-cell {
-  font-weight: 600;
-  color: #409eff;
+.sent-content {
+  color: #67c23a;
+}
+
+.skip-cell {
+  color: #e6a23c;
 }
 
 .text-muted {
@@ -324,33 +494,14 @@ onMounted(() => {
   font-weight: 500;
 }
 
-.reasons-block {
-  background-color: #f5f7fa;
-  border-radius: 6px;
-  padding: 12px 16px;
-}
-
-.reasons-title {
-  font-size: 14px;
-  font-weight: 600;
-  color: #303133;
-  margin-bottom: 8px;
-}
-
-.reasons-list {
-  margin: 0;
-  padding-left: 20px;
-  color: #606266;
-  font-size: 13px;
-  line-height: 1.8;
-}
-
-.reasons-empty {
-  padding: 8px 0;
-}
-
 .detail-close {
   align-self: flex-start;
   margin-top: 8px;
+}
+
+.conversion-hint {
+  margin-bottom: 16px;
+  font-size: 14px;
+  color: #606266;
 }
 </style>

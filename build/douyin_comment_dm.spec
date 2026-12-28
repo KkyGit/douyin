@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-# PyInstaller 打包配置 - Boss 直聘自动投递 v3.1
+# PyInstaller 打包配置 - 抖音评论私信自动化 v3.1
 # 使用 PyWebView 桌面应用入口，无控制台黑框
 # 兼容 PyInstaller 6.x + Python 3.10
 
@@ -22,7 +22,6 @@ a = Analysis(
         # 默认配置
         ('../backend/config/default.yaml', 'config'),
         ('../backend/config/model_config.yaml', 'config'),
-        ('../backend/config/blacklist.yaml', 'config'),
         # 模板图片
         ('../backend/data/templates', 'data/templates'),
         # 应用图标（运行时设置窗口图标用）
@@ -39,8 +38,6 @@ a = Analysis(
         'uvicorn.protocols.websockets.auto',
         'uvicorn.lifespan',
         'uvicorn.lifespan.on',
-        # calibrate.py 依赖
-        'calibrate',
         'yaml',
         # PyWebView 依赖
         'webview',
@@ -59,7 +56,7 @@ exe = EXE(
     a.scripts,
     [],
     exclude_binaries=True,
-    name='BossAuto',
+    name='DouyinCommentDM',
     console=False,           # 无控制台窗口（PyWebView 桌面应用）
     icon='../build/icon.ico',  # 应用图标
     upx=True,
@@ -70,5 +67,5 @@ coll = COLLECT(
     a.binaries,
     a.zipfiles,
     a.datas,
-    name='BossAuto',
+    name='DouyinCommentDM',
 )

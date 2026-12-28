@@ -25,6 +25,7 @@ except Exception:
 
 import os
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -51,13 +52,33 @@ for p in site.getusersitepackages():
 
 # ===== 错误日志文件（无控制台时捕获后端启动错误）=====
 def _get_log_file() -> Path:
-    """启动日志文件路径（使用 %APPDATA% 避免权限问题）"""
-    if getattr(sys, "frozen", False):
-        base = Path(os.environ.get("APPDATA", Path.home())) / "BossAuto"
-        base.mkdir(parents=True, exist_ok=True)
-    else:
-        base = Path(__file__).parent
-    return base / "startup.log"
+    """启动日志文件路径
+
+    与 app/utils/paths.py 使用同一个跨平台可写目录：
+      Windows : %APPDATA%/DouyinCommentDM/
+      macOS   : ~/Library/Application Support/DouyinCommentDM/
+      Linux   : $XDG_DATA_HOME/DouyinCommentDM/ 或 ~/.local/share/DouyinCommentDM/
+    开发环境仍写在 backend/ 下。
+    """
+    try:
+        from app.utils.paths import _get_writable_root
+
+        return _get_writable_root() / "startup.log"
+    except Exception:
+        # 兜底：paths 模块尚未可导入时，按平台选择可写目录
+        if getattr(sys, "frozen", False):
+            if sys.platform == "darwin":
+                base = Path.home() / "Library" / "Application Support" / "DouyinCommentDM"
+            elif sys.platform == "win32":
+                base = Path(os.environ.get("APPDATA", Path.home())) / "DouyinCommentDM"
+            else:
+                base = Path(
+                    os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share")
+                ) / "DouyinCommentDM"
+            base.mkdir(parents=True, exist_ok=True)
+        else:
+            base = Path(__file__).parent
+        return base / "startup.log"
 
 
 def _write_log(msg: str) -> None:
@@ -152,16 +173,27 @@ def main() -> None:
             f"错误信息:\n{error_detail[:500]}\n\n"
             f"详细日志: {log_path}"
         )
-        _write_log(f"启动失败，弹出错误对话框")
-        try:
-            ctypes.windll.user32.MessageBoxW(
-                0,
-                full_msg,
-                "Boss直聘自动投递 - 启动错误",
-                0x10,  # MB_ICONERROR
-            )
-        except Exception:
-            pass
+        _write_log(f"启动失败，显示错误")
+        if sys.platform == "win32":
+            try:
+                ctypes.windll.user32.MessageBoxW(
+                    0, full_msg, "抖音评论私信自动化 - 启动错误", 0x10
+                )
+            except Exception:
+                pass
+        else:
+            # macOS/Linux：打印到控制台 + AppleScript 弹窗（不阻塞）
+            print(full_msg, file=sys.stderr)
+            if sys.platform == "darwin":
+                try:
+                    safe = full_msg.replace('"', '\\"').replace("\n", "\\n")
+                    subprocess.run(
+                        ["osascript", "-e",
+                         f'display dialog "{safe}" with title "抖音评论私信自动化 - 启动错误" buttons {{"确定"}} with icon stop'],
+                        capture_output=True, timeout=10,
+                    )
+                except Exception:
+                    pass
         return
 
     _write_log("后端就绪，打开桌面窗口...")
@@ -169,7 +201,7 @@ def main() -> None:
 
     # 设置 AppUserModelID（让任务栏显示自定义图标而非默认 Python 图标）
     try:
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("BossAuto.App")
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("DouyinCommentDM.App")
     except Exception:
         pass
 
@@ -181,13 +213,15 @@ def main() -> None:
 
     # 后台线程：等待窗口创建后设置窗口图标
     def _set_window_icon() -> None:
+        if sys.platform != "win32":
+            return  # macOS/Linux 的窗口图标由 webview/AppKit 处理
         WM_SETICON = 0x0080
         ICON_BIG = 1
         ICON_SMALL = 0
         user32 = ctypes.windll.user32
         for _ in range(50):  # 最多等待 10 秒
             time.sleep(0.2)
-            hwnd = user32.FindWindowW(None, "Boss直聘自动投递")
+            hwnd = user32.FindWindowW(None, "抖音评论私信自动化")
             if hwnd:
                 try:
                     hicon = user32.LoadImageW(0, icon_path, 1, 0, 0, 0x10)  # LR_LOADFROMFILE
@@ -204,7 +238,7 @@ def main() -> None:
 
     # 创建桌面窗口
     webview.create_window(
-        title="Boss直聘自动投递",
+        title="抖音评论私信自动化",
         url=f"http://127.0.0.1:{port}",
         width=1280,
         height=860,

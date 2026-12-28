@@ -1,0 +1,2711 @@
+"""抖音电脑版「评论区批量私信」Worker
+
+抖音是一个状态机流程：
+
+    feed(视频流) --点评论图标--> comments(评论面板)
+       --> 点头像 --> profile(个人主页) --点私信--> dm(私信侧边栏)
+       --> 输入并发送「你好」--> 返回评论面板 --> 下一个用户
+
+设计要点：
+- 每一步执行前用 VLM 识别当前状态，据此决定下一步动作（感知交给 VLM，决策交给状态机）。
+- 固定按钮（评论图标/私信按钮/输入框/发送按钮）用 VLM + 局部裁剪定位，坐标即时换算，不缓存。
+- 去重靠数据库（N 天内已私信用户跳过）+ 内存集合，双保险。
+- dry_run 走同一套状态机代码路径，只是 ActionExecutor 不真实点击。
+- status() 返回状态机运行字段，供前端/API 展示进度与统计。
+"""
+from __future__ import annotations
+
+import random
+import re
+import threading
+import time
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from typing import Any, Optional
+
+import numpy as np
+from PIL import Image
+
+from app.core.action import ActionExecutor
+from app.core.browser import BrowserController
+from app.core.vlm import VLMEngine
+from app.models.database import (
+    douyin_usernames_match,
+    get_douyin_conversion_counts,
+    get_douyin_today_count,
+    is_douyin_user_messaged_recently,
+    normalize_douyin_username,
+    record_douyin_click,
+    record_douyin_message,
+    update_douyin_click_result,
+)
+from app.services.config_service import get_douyin_params
+from app.utils.logger import get_logger
+
+logger = get_logger(__name__)
+
+# 状态枚举
+STATE_IDLE = "idle"
+STATE_RUNNING = "running"
+STATE_STOPPING = "stopping"
+STATE_COMPLETED = "completed"
+STATE_FAILED = "failed"
+
+# 抖音界面状态
+S_FEED = "feed"
+S_COMMENTS = "comments"
+S_PROFILE = "profile"
+S_DM = "dm"
+S_DM_INBOX = "dm_inbox"   # 像素分类内部状态：新会话点私信后的「消息」会话列表（分发时按 dm 处理）
+S_LOGIN = "login"
+S_CAPTCHA = "captcha"
+S_OTHER = "other"
+
+# 页面 → 允许动作契约：任何页面只允许执行本表对应的动作，越界一律先纠正回安全页面。
+# 目的是防止误点后继续沿错误分支操作（例如评论区输入框被当成私信面板而发错人）。
+PAGE_ACTION_CONTRACT: dict[str, str] = {
+    S_FEED: "open_comments",            # 只点右侧评论图标；日期页返回失败期间只允许回主页
+    S_COMMENTS: "pick_commenter",       # 只点头像或滚动，绝不点私信/发送
+    S_PROFILE: "dm_button_or_return",   # 发完只返回评论区；未发只点右上角私信按钮
+    S_DM: "send_or_close",              # 仅 _dm_expected 时允许发送；after_send 只允许关闭
+    S_DM_INBOX: "open_conversation",    # 仅 _dm_expected 时允许点第一行会话
+    S_OTHER: "recover_only",            # 未知界面只允许纠正回退，不做业务点击
+}
+
+_DEFAULT_DOUYIN_CONFIG: dict[str, Any] = {
+    "message": "你好",
+    "search_keyword": "单身奶爸",
+    "intent_keywords": ["怎么买", "多少钱", "想要", "联系", "价格", "微信"],
+    "exclude_intent_keywords": ["招聘", "兼职", "同行", "广告", "代发"],
+    "intent_match_mode": "any",
+    "templates": [
+        {
+            "name": "截流话术1",
+            "text": "{username}你好，看到你评论「{comment}」，我这边有同款，可以发你详细资料。",
+        },
+        {
+            "name": "截流话术2",
+            "text": "在{video}看到你的评论「{comment}」，需要的话我可以给你发一份介绍。",
+        },
+        {
+            "name": "截流话术3",
+            "text": "你好，刚好看到你在{video}的评论，有需要可以私信我发你详情。",
+        },
+    ],
+    "template_strategy": "round_robin",
+    # 主页身份筛选：默认全部关闭，打开后任一硬性条件不满足即跳过私信
+    "profile_filter": {
+        "works_enabled": False,
+        "works_min": 20,
+        "following_enabled": False,
+        "following_min": 200,
+        "followers_enabled": False,
+        "followers_min": 100,
+        "likes_enabled": False,
+        "likes_min": 100,
+        "douyin_id_enabled": False,
+        "douyin_id_min_len": 9,
+        # 第一个作品的发布日期需严格晚于该日期；为空或主页无作品时不生效
+        "video_date_enabled": False,
+        "video_date_min": "2026-01-01",
+    },
+    "daily_limit": 150,
+    "dedup_days": 30,
+    "max_iterations": 100,
+    "click_jitter": 3,
+    "click_delay": 0.06,       # 抖音点击前驻留延时（秒）
+    "front_throttle": 1.2,     # 抖音窗口前置失败后 N 秒内不重复尝试
+    "scroll_clicks": 7,        # 评论区每次向下滚动的滚轮步数（越大一次滚过的评论越多）
+    "users_per_video": 5,      # 每个视频最多处理多少个头像；0 表示不自动切换视频
+    "next_video_scroll_clicks": 1,  # 视频流下滑多少个滚轮步数算切到下一条视频
+    # 「点头像 → 返回评论区准备点下一个」整个周期的随机时长控制
+    "cycle_enabled": True,
+    "cycle_min_seconds": 30,
+    "cycle_max_seconds": 40,
+    # wait 大部分是「等待界面切换」的最长超时：轮询像素状态一旦切换成功立即继续；
+    # after_send 是发送后的固定等待（确保消息已发出）。
+    "wait": {
+        "after_click": 1.5,
+        "after_open_comments": 2.0,
+        "after_avatar": 2.5,
+        "after_private_msg": 2.5,
+        "after_send": 0.7,
+        "after_next_video": 1.0,   # 视频流下滑切换视频后的等待
+        # 消息列表异步加载：点私信后目标用户需数秒才刷新到第一行，
+        # 固定等这段时间再点第一行，避免误点上一次的旧会话（主页 A/私信 B 错位）。
+        "inbox_settle": 2.2,
+    },
+    "crop": {
+        "comment_panel": [0.70, 0.0, 1.0, 1.0],
+        "profile_works": [0.0, 0.28, 0.55, 0.85],
+        "video_date": [0.0, 0.90, 0.40, 1.0],
+        "profile_top": [0.0, 0.0, 1.0, 0.28],
+        "dm_panel": [0.70, 0.0, 1.0, 1.0],
+        # 只覆盖右侧图标列（头像/点赞/评论/收藏），下沿放宽以兼容搜索详情页更靠下的图标排布
+        "feed_actions": [0.90, 0.35, 1.0, 0.85],
+    },
+}
+
+
+class DouyinWorker:
+    """抖音评论区私信 Worker（线程安全）"""
+
+    def __init__(
+        self,
+        vlm: VLMEngine,
+        browser: BrowserController,
+        dry_run: bool = False,
+        max_iterations: Optional[int] = None,
+        message: Optional[str] = None,
+        search_keyword: Optional[str] = None,
+        account: str = "",
+    ) -> None:
+        self.account = str(account or "").strip()
+        self.vlm = vlm
+        self.browser = browser
+        self.action = ActionExecutor(dry_run=dry_run)
+        self.dry_run = bool(dry_run)
+        # 配置：默认值 + 用户覆盖（浅合并 wait / crop 子字典）
+        cfg = dict(_DEFAULT_DOUYIN_CONFIG)
+        try:
+            user_cfg = get_douyin_params() or {}
+        except Exception as e:
+            logger.warning("读取抖音配置失败，用默认值: %s", e)
+            user_cfg = {}
+        cfg.update({k: v for k, v in user_cfg.items() if v is not None})
+        for key in ("wait", "crop", "profile_filter"):
+            if isinstance(user_cfg.get(key), dict):
+                merged = dict(cfg[key])
+                merged.update(user_cfg[key])
+                cfg[key] = merged
+        self.config = cfg
+        # 搜索关键词：启动未显式传（None）时用配置默认值；显式传空串则表示不检索
+        raw_kw = cfg.get("search_keyword", "") if search_keyword is None else search_keyword
+        self.search_keyword = str(raw_kw or "").strip()
+
+        # 启动参数 message 优先于模板；非空的显式传参视为"启动参数"
+        self._explicit_message = bool(message and str(message).strip())
+        self.message = message or str(cfg.get("message", "你好"))
+
+        # 意向筛选：命中任一/all 才私信；排除词命中任一直接跳过
+        self.intent_keywords = [
+            str(k).strip() for k in (cfg.get("intent_keywords") or []) if str(k).strip()
+        ]
+        self.exclude_intent_keywords = [
+            str(k).strip() for k in (cfg.get("exclude_intent_keywords") or []) if str(k).strip()
+        ]
+        self.intent_match_mode = str(
+            cfg.get("intent_match_mode", "any") or "any"
+        ).strip().lower()
+        if self.intent_match_mode not in ("any", "all"):
+            self.intent_match_mode = "any"
+
+        # 话术模板：round_robin 循环 / random 随机，支持 {username}/{comment}/{video}
+        self.templates: list[dict[str, str]] = []
+        for t in (cfg.get("templates") or []):
+            if not isinstance(t, dict):
+                continue
+            text = str(t.get("text") or "").strip()
+            if not text:
+                continue
+            name = str(t.get("name") or "").strip() or "模板"
+            self.templates.append({"name": name, "text": text})
+        self.template_strategy = str(
+            cfg.get("template_strategy", "round_robin") or "round_robin"
+        ).strip().lower()
+        if self.template_strategy not in ("round_robin", "random"):
+            self.template_strategy = "round_robin"
+        self._template_index = 0
+
+        # 主页身份筛选（排除同行）：每项独立开关 + 可配置阈值，严格大于阈值才算通过
+        pf_default = dict(_DEFAULT_DOUYIN_CONFIG["profile_filter"])
+        pf_user = cfg.get("profile_filter") or {}
+        self.profile_filter: dict[str, Any] = {}
+        for key, default in pf_default.items():
+            val = pf_user.get(key, default)
+            if key.endswith("_enabled"):
+                self.profile_filter[key] = bool(val)
+            elif key == "video_date_min":
+                self.profile_filter[key] = str(val or "").strip()
+            else:
+                try:
+                    self.profile_filter[key] = int(val)
+                except (TypeError, ValueError):
+                    self.profile_filter[key] = int(default)
+        self._video_date_min = self._parse_publish_date(
+            self.profile_filter.get("video_date_min")
+        )
+        if self.profile_filter.get("video_date_enabled") and self._video_date_min is None:
+            logger.warning(
+                "video_date_min 日期格式无效(%s)，发布日期规则不生效，请用 YYYY-MM-DD",
+                self.profile_filter.get("video_date_min"),
+            )
+
+        self.daily_limit = int(cfg.get("daily_limit", 150))
+        self.dedup_days = int(cfg.get("dedup_days", 30))
+        self.click_jitter = int(cfg.get("click_jitter", 3))
+        self.click_delay = float(cfg.get("click_delay", 0.06))
+        self.front_throttle = float(cfg.get("front_throttle", 1.2))
+        self.scroll_clicks = int(cfg.get("scroll_clicks", 7))
+        self.users_per_video = max(0, int(cfg.get("users_per_video", 5)))
+        self.next_video_scroll_clicks = max(1, int(cfg.get("next_video_scroll_clicks", 1)))
+        # 周期节奏开关：关闭时完全不等待；开启时至少 1 秒，避免误填 0 导致节奏失效
+        self.cycle_enabled = bool(cfg.get("cycle_enabled", True))
+        self.cycle_min_seconds = max(1.0, float(cfg.get("cycle_min_seconds", 30) or 0))
+        self.cycle_max_seconds = max(
+            self.cycle_min_seconds, float(cfg.get("cycle_max_seconds", 40) or 0)
+        )
+        # 当前周期的起点与目标时长（点击头像时开始计时，回到评论区后补齐）
+        self._cycle_started_at: Optional[float] = None
+        self._cycle_target: float = 0.0
+        self.wait = cfg["wait"]
+        self.crop = cfg["crop"]
+        self.max_iterations = int(max_iterations or cfg.get("max_iterations", 100))
+
+        # 运行状态
+        self._lock = threading.Lock()
+        self._thread: Optional[threading.Thread] = None
+        self._stop_requested = False
+        self._state: str = STATE_IDLE
+        self._started_at: Optional[str] = None
+        self._ended_at: Optional[str] = None
+        self._error: Optional[str] = None
+        self._current_step: str = ""
+
+        # 抖音维度统计（点击/发送/跳过/去重）
+        self._stats: dict[str, Any] = self._fresh_stats()
+        # 决策日志：username / message / status / reason
+        self._decisions: list[dict] = []
+        # 待私信用户列表（悬浮窗拟处理计划）
+        self._plan: list[dict] = []
+
+        # 状态机运行时变量
+        self._current_click_event_id: Optional[int] = None  # 本次点击对应的 DB 事件
+        self._pending_user: str = ""       # 已点头像、等待私信的目标用户
+        # 本次点击对应的话术/营销上下文（点击时确定，发送时落库）
+        self._pending_message: str = ""
+        self._pending_template_name: str = ""
+        self._pending_intent_keyword: str = ""
+        self._pending_comment_text: str = ""
+        self._pending_video_index: int = 1
+        self._after_send: bool = False     # 刚发完私信，主页应返回而非再点私信
+        # 只有真的点过主页「私信按钮」后才允许进入 dm 分支发消息；
+        # 避免评论区底部的评论输入框被误判成私信输入条而跳过点头像。
+        self._dm_expected: bool = False
+        # 看发布日期后返回主页失败时置位：下一轮只允许返回主页，禁止点右侧评论按钮
+        self._feed_back_to_profile: bool = False
+        # 会话是否从「消息列表」点进来的：只有这条路径可能点错会话需要昵称校验。
+        # 从主页直接打开的 dm 天然属于当前主页用户，且面板显示的是抖音号而非昵称，
+        # 无法用昵称校验——若不区分会把大量正确会话误判成不匹配而不发送。
+        self._from_inbox: bool = False
+        self._processed_users: set[str] = set()
+        self._no_progress: int = 0
+        self._shot_fail_streak: int = 0   # 连续截图失败轮数（触发熔断）
+        self._last_state: str = ""
+        # 评论识别缓存：返回评论区时滚动位置通常不变，同屏评论无需重复调 VLM。
+        # key 为头像列 y 坐标列表，命中则复用昵称识别结果（约省 2s/人）。
+        self._comments_cache: Optional[tuple[list[int], list[dict]]] = None
+        # 当前视频维度：已点击处理的用户数与视频序号（全局去重仍走 _processed_users）
+        self._video_index: int = 1
+        self._video_processed_count: int = 0
+        self._stats["users_per_video"] = self.users_per_video
+        # dry_run 内部状态机
+        self._dry_phase: int = 0
+        self._dry_user_idx: int = 0
+
+    # ----------------- 公共接口 -----------------
+
+    def start(self) -> dict[str, Any]:
+        with self._lock:
+            if self._state == STATE_RUNNING:
+                return {"success": False, "message": "任务已在运行中"}
+            self._state = STATE_RUNNING
+            self._stop_requested = False
+            self._started_at = datetime.now().isoformat(timespec="seconds")
+            self._ended_at = None
+            self._error = None
+            self._stats = self._fresh_stats()
+            self._stats["users_per_video"] = self.users_per_video
+            self._decisions = []
+            self._plan = []
+            self._video_index = 1
+            self._video_processed_count = 0
+            self._pending_user = ""
+            self._pending_message = ""
+            self._pending_template_name = ""
+            self._pending_intent_keyword = ""
+            self._pending_comment_text = ""
+            self._pending_video_index = 1
+            self._template_index = 0
+            self._after_send = False
+            self._dm_expected = False
+            self._feed_back_to_profile = False
+            self._cycle_started_at = None
+            self._cycle_target = 0.0
+            self._processed_users = set()
+            self._current_click_event_id = None
+            self._no_progress = 0
+            self._shot_fail_streak = 0
+            self._comments_cache = None
+            self._dry_phase = 0
+            self._dry_user_idx = 0
+        self._thread = threading.Thread(
+            target=self._run_safe, name="DouyinWorker", daemon=True
+        )
+        self._thread.start()
+        cycle_desc = f"{self.cycle_min_seconds:.1f}~{self.cycle_max_seconds:.1f}s" if self.cycle_enabled else "off"
+        logger.info(
+            "抖音私信任务已启动 (account=%s, dry_run=%s, max_iter=%d, message=%s, cycle=%s)",
+            self.account or "未指定", self.dry_run, self.max_iterations, self.message, cycle_desc,
+        )
+        return {
+            "success": True,
+            "message": "任务已启动",
+            "dry_run": self.dry_run,
+            "started_at": self._started_at,
+            "platform": "douyin",
+            "account": self.account,
+        }
+
+    def stop(self) -> dict[str, Any]:
+        with self._lock:
+            if self._state != STATE_RUNNING:
+                return {"success": False, "message": f"当前状态 {self._state}，无法停止"}
+            self._stop_requested = True
+            self._state = STATE_STOPPING
+        logger.info("收到停止请求，将在当前步骤结束后退出")
+        return {"success": True, "message": "停止请求已提交"}
+
+    def status(self) -> dict[str, Any]:
+        # 回复/转化是人工在历史页标记的，存 DB；每次 status 同步到任务统计，
+        # 让监控页和 /stats/today 展示一致。
+        try:
+            replied, converted = get_douyin_conversion_counts()
+        except Exception as e:
+            logger.warning("读取转化统计失败，沿用内存值: %s", e)
+            replied = converted = None
+        with self._lock:
+            stats = dict(self._stats)
+            if replied is not None:
+                stats["replied_count"] = replied
+            if converted is not None:
+                stats["converted_count"] = converted
+            return {
+                "state": self._state,
+                "dry_run": self.dry_run,
+                "started_at": self._started_at,
+                "ended_at": self._ended_at,
+                "error": self._error,
+                "stats": stats,
+                "last_candidates_count": len(self._plan),
+                "last_decisions": list(self._decisions[-10:]),
+                "action_stats": self.action.stats(),
+                "vlm_mode": self.vlm.mode,
+                "stop_requested": self._stop_requested,
+                "current_step": self._current_step,
+                "current_plan": [dict(p) for p in self._plan],
+                "platform": "douyin",
+                "account": self.account,
+                "message": self.message,
+                "daily_limit": self.daily_limit,
+            }
+
+    # ----------------- 内部：状态管理 -----------------
+
+    @staticmethod
+    def _fresh_stats() -> dict[str, Any]:
+        return {
+            "iterations": 0,
+            "clicked_count": 0,       # 实际点击评论头像次数
+            "sent_count": 0,          # 成功发送私信次数
+            "scanned_count": 0,       # 识别到的评论用户数
+            "duplicate_skipped": 0,   # 已私信过的重复用户
+            "mismatch_skipped": 0,    # 会话对象不匹配
+            "failed_skipped": 0,      # 输入/发送失败
+            "no_position_skipped": 0, # 头像坐标不可用
+            "intent_skipped": 0,      # 评论未命中意向关键词跳过
+            "profile_filter_skipped": 0,  # 主页身份信息不符合跳过
+            "total_skipped": 0,
+            "unique_users": 0,        # 本轮去重后的不同用户数
+            "video_index": 1,         # 当前视频序号（从 1 开始）
+            "videos_switched": 0,     # 已自动切换的视频次数
+            "recovered_count": 0,     # 误点/异常页面自动纠正次数
+            "current_video_processed": 0,  # 当前视频已点击处理的用户数
+            "users_per_video": 0,     # 每视频上限，初始化时写实际配置值
+            "replied_count": 0,       # 已回复数（来自 DB 转化标记）
+            "converted_count": 0,     # 已转化数（来自 DB 转化标记）
+            "total_applied": 0,       # sent_count 的兼容别名
+        }
+
+    def _is_stopped(self) -> bool:
+        with self._lock:
+            return self._stop_requested
+
+    def _set_step(self, step: str) -> None:
+        with self._lock:
+            self._current_step = step
+        logger.info("[STEP] %s", step)
+
+    def _bump(self, key: str, n: int = 1) -> None:
+        # 旧字段名映射到抖音语义字段，同时保留 total_applied 兼容别名
+        aliases = {"total_applied": "sent_count", "total_scanned": "scanned_count"}
+        with self._lock:
+            self._stats[key] = int(self._stats.get(key, 0)) + n
+            alt = aliases.get(key)
+            if alt:
+                self._stats[alt] = int(self._stats.get(alt, 0)) + n
+
+    def _add_decision(
+        self, username: str, action: str, reason: str = "",
+        message: Optional[str] = None,
+    ) -> None:
+        status = {"applied": "sent", "skipped": "skipped", "failed": "failed"}.get(action, action)
+        msg = message if message is not None else (self.message if status == "sent" else "")
+        with self._lock:
+            self._decisions.append({
+                "username": username,
+                "message": msg,
+                "status": status,
+                "action": status,  # 兼容只认 action 的旧前端组件
+                "reason": reason,
+                "skip_reason": reason or None,
+                "reasons": [reason] if reason else [],
+            })
+            if len(self._decisions) > 50:
+                self._decisions = self._decisions[-50:]
+
+    def _set_plan(self, users: list[str]) -> None:
+        with self._lock:
+            self._plan = [
+                {"username": u, "message": "", "status": "pending", "reason": ""}
+                for u in users
+            ]
+
+    def _update_plan(
+        self, username: str, status: str, reason: str = "",
+        message: Optional[str] = None,
+    ) -> None:
+        mapped = {"applying": "clicked", "applied": "sent"}.get(status, status)
+        with self._lock:
+            for p in self._plan:
+                if p.get("username") == username:
+                    p["status"] = mapped
+                    if mapped == "sent":
+                        p["message"] = message if message is not None else self.message
+                    if reason:
+                        p["reason"] = reason
+                    break
+
+    # ----------------- 意向筛选 / 话术模板 -----------------
+
+    def _comment_intent_match(self, comment_text: str) -> tuple[bool, str]:
+        """按配置的意向关键词筛选评论正文。
+
+        返回 (是否命中, 匹配词/原因)：
+        - 排除词命中任一 → (False, "排除:<词>")
+        - intent_keywords 为空 → (True, "")
+        - any 命中任一 → (True, 第一个命中词)
+        - all 全部命中 → (True, "全部命中")，否则 (False, "")
+        匹配统一用 casefold 子串匹配。
+        """
+        text = str(comment_text or "").casefold()
+        for kw in self.exclude_intent_keywords:
+            if kw and kw.casefold() in text:
+                return False, f"排除:{kw}"
+        if not self.intent_keywords:
+            return True, ""
+        hits = [kw for kw in self.intent_keywords if kw and kw.casefold() in text]
+        if not hits:
+            return False, ""
+        if self.intent_match_mode == "all":
+            if len(hits) == len(self.intent_keywords):
+                return True, "全部命中"
+            return False, ""
+        return True, hits[0]
+
+    @staticmethod
+    def _parse_profile_count(value: Any) -> Optional[int]:
+        """解析主页数量文本：支持 123、1,234、1.2万、3.5w、2k 等。"""
+        if value is None:
+            return None
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, (int, float)):
+            return max(0, int(round(float(value))))
+        text = str(value).strip().replace(",", "").replace("，", "")
+        if not text:
+            return None
+        m = re.search(r"(\d+(?:\.\d+)?)\s*([万wW千kK])?", text)
+        if not m:
+            return None
+        num = float(m.group(1))
+        unit = m.group(2)
+        if unit in ("万", "w", "W"):
+            num *= 10000
+        elif unit in ("千", "k", "K"):
+            num *= 1000
+        return max(0, int(round(num)))
+
+    @staticmethod
+    def _parse_douyin_id_len(value: Any) -> int:
+        """抖音号位数：去掉「抖音号：」等前缀和分隔符，统计号码字符数（兼容字母数字混合号）。"""
+        text = str(value or "").strip()
+        text = re.sub(r"^抖音号\s*[:：]?\s*", "", text, flags=re.IGNORECASE)
+        text = re.sub(r"[\s:：\-_]+", "", text)
+        return len(text)
+
+    def _profile_filter_enabled(self) -> bool:
+        return any(
+            bool(self.profile_filter.get(key))
+            for key in (
+                "works_enabled",
+                "following_enabled",
+                "followers_enabled",
+                "likes_enabled",
+                "douyin_id_enabled",
+                "video_date_enabled",
+            )
+        )
+
+    def _video_date_rule_enabled(self) -> bool:
+        return bool(self.profile_filter.get("video_date_enabled")) and self._video_date_min is not None
+
+    def _profile_identity_match(self, info: dict[str, Any]) -> tuple[bool, str]:
+        """按已开启的硬性规则校验主页身份；任一不满足即 False。"""
+        rules = (
+            ("works_enabled", "works_count", "works_min", "作品数"),
+            ("following_enabled", "following_count", "following_min", "关注数"),
+            ("followers_enabled", "followers_count", "followers_min", "粉丝数"),
+            ("likes_enabled", "likes_count", "likes_min", "获赞数"),
+            ("douyin_id_enabled", "douyin_id_len", "douyin_id_min_len", "抖音号位数"),
+        )
+        for enabled_key, value_key, min_key, label in rules:
+            if not bool(self.profile_filter.get(enabled_key)):
+                continue
+            value = info.get(value_key)
+            threshold = int(self.profile_filter.get(min_key, 0))
+            if value is None:
+                return False, f"主页身份识别失败:{label}"
+            if not (int(value) > threshold):
+                return False, f"主页身份不符:{label}{int(value)}<={threshold}"
+        return True, ""
+
+    def _check_profile_identity(self, shot: str, target: str) -> tuple[bool, str, dict[str, Any]]:
+        """识别主页顶部身份信息并做硬性条件筛选。"""
+        if not self._profile_filter_enabled():
+            return True, "", {}
+        try:
+            crop_path, _, _ = self._crop(shot, tuple(self.crop["profile_top"]))
+            raw = self.vlm.recognize_douyin_profile_info(crop_path)
+        except Exception as e:
+            logger.warning("识别主页身份信息失败(%s): %s", target, e)
+            return False, "主页身份识别失败", {}
+        if not isinstance(raw, dict) or "error" in raw:
+            logger.warning("主页身份信息识别异常(%s): %s", target, raw)
+            return False, "主页身份识别失败", {}
+        info = {
+            "works_count": self._parse_profile_count(raw.get("works_count")),
+            "following_count": self._parse_profile_count(raw.get("following_count")),
+            "followers_count": self._parse_profile_count(raw.get("followers_count")),
+            "likes_count": self._parse_profile_count(raw.get("likes_count")),
+            "douyin_id_len": self._parse_douyin_id_len(raw.get("douyin_id")),
+            "raw": raw,
+        }
+        ok, reason = self._profile_identity_match(info)
+        logger.info("主页身份校验 %s: %s | %s", target, "通过" if ok else "跳过", reason or info)
+        return ok, reason, info
+
+    @staticmethod
+    def _parse_publish_date(value: Any, today: Optional[date] = None) -> Optional[date]:
+        """解析发布日期文本为 date：支持 YYYY-MM-DD / YYYY年M月D日 / M月D日 / 相对时间。"""
+        today = today or date.today()
+        if isinstance(value, datetime):
+            return value.date()
+        if isinstance(value, date):
+            return value
+        text = str(value or "").strip()
+        if not text:
+            return None
+        m = re.search(r"(\d{4})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})", text)
+        if m:
+            try:
+                return date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+            except ValueError:
+                return None
+        m = re.search(r"(?<!\d)(\d{1,2})\s*月\s*(\d{1,2})\s*日?", text)
+        if m:
+            try:
+                return date(today.year, int(m.group(1)), int(m.group(2)))
+            except ValueError:
+                return None
+        # 相对时间兜底解析：分钟/小时级视为今天，其余按天/周/月/年回推
+        if re.search(r"(\d+\s*分钟前|\d+\s*小时前|刚刚|今天|今日)", text):
+            return today
+        if "前天" in text:
+            return today - timedelta(days=2)
+        if "昨天" in text:
+            return today - timedelta(days=1)
+        for unit, days in (("天前", 1), ("周前", 7), ("个?月前", 30), ("年前", 365)):
+            m = re.search(rf"(\d+)\s*{unit}", text)
+            if m:
+                return today - timedelta(days=days * int(m.group(1)))
+        return None
+
+    def _wait_for_video_page(self) -> Optional[str]:
+        """点击作品后轮询截图，直到离开主页/评论/私信界面；超时返回最后一张截图。"""
+        timeout = float(self.wait.get("after_click", 0.0))
+        if self.dry_run:
+            return None
+        deadline = time.monotonic() + max(0.0, timeout)
+        last_shot: Optional[str] = None
+        while True:
+            shot = self.browser.take_douyin_screenshot(filename="dy_video_date.png", quiet=True)
+            if shot:
+                last_shot = shot
+                try:
+                    with Image.open(shot) as img:
+                        arr = np.asarray(img.convert("RGB"))
+                    st = self._classify_pixel_state_arr(arr)
+                    # 作品页特征：已离开主页/评论/私信，且左上角返回主页按钮已出现
+                    if st is None and self._detect_video_back_arr(arr) is not None:
+                        return shot
+                except Exception:
+                    return shot
+            if time.monotonic() >= deadline:
+                return last_shot
+            time.sleep(0.04)
+
+    def _wait_for_works_grid(self, shot: str) -> str:
+        """等待主页作品缩略图渲染完成，返回最新截图（加载中转圈时作品区几乎全暗）。"""
+        timeout = float(self.wait.get("after_avatar", 2.5) or 0)
+        if self.dry_run or timeout <= 0:
+            return shot
+        deadline = time.monotonic() + timeout
+        cur = shot
+        while True:
+            try:
+                with Image.open(cur) as img:
+                    arr = np.asarray(img.convert("RGB"))
+                h, w = arr.shape[:2]
+                roi = arr[int(h * 0.34):int(h * 0.85), 0:int(w * 0.55)]
+                if roi.size and float((roi.max(axis=2) > 70).mean()) >= 0.005:
+                    return cur
+            except Exception:
+                return cur
+            if time.monotonic() >= deadline:
+                return cur
+            time.sleep(0.15)
+            nxt = self.browser.take_douyin_screenshot(
+                filename="dy_works_wait.png", quiet=True
+            )
+            if nxt:
+                cur = nxt
+
+    def _check_first_video_date(
+        self, shot: str, target: str, works_count: Optional[int],
+    ) -> tuple[bool, str, dict[str, Any]]:
+        """点开主页第一个作品，识别发布日期并判断是否严格晚于设定日期。
+
+        Returns (是否通过, 跳过原因, 附加信息)；aborted=True 表示未能正常打开作品，
+        调用方应结束本轮，不要继续点私信。
+        """
+        if not self._video_date_rule_enabled():
+            return True, "", {}
+        if works_count is not None and works_count <= 0:
+            logger.info("主页无作品，跳过发布日期校验: %s", target)
+            return True, "", {"no_works": True}
+
+        self._set_step(f"主页：查看「{target}」第一个作品的发布日期...")
+        shot = self._wait_for_works_grid(shot)
+        loc: dict[str, Any] = {}
+        for attempt in range(2):
+            try:
+                loc = self.vlm.find_douyin_element(
+                    shot,
+                    "个人主页作品列表里的第一个视频封面（左上角第一个作品缩略图，不是头像）",
+                    crop_ratio=tuple(self.crop["profile_works"]),
+                )
+            except Exception as e:
+                logger.warning("定位第一个作品失败(%s): %s", target, e)
+                return True, "", {"no_video_found": True}
+            if loc.get("found") and loc.get("center"):
+                break
+            if attempt == 0:
+                time.sleep(0.3)
+                nxt = self.browser.take_douyin_screenshot(
+                    filename="dy_works_retry.png", quiet=True
+                )
+                if nxt:
+                    shot = nxt
+        if not loc.get("found") or not loc.get("center"):
+            logger.info("未找到第一个作品（可能作品区未加载完成），跳过发布日期校验: %s", target)
+            return True, "", {"no_video_found": True}
+        sx, sy = int(loc["center"][0]), int(loc["center"][1])
+        x, y = self.browser.douyin_screenshot_to_screen(sx, sy)
+        self._click(x, y, "点击主页第一个作品")
+
+        video_shot = self._wait_for_video_page()
+        if not video_shot:
+            self._set_step("打开作品失败，本轮不继续")
+            return True, "", {"aborted": True}
+        date_crop = self.crop.get("video_date", (0.0, 0.90, 0.40, 1.0))
+        try:
+            raw = self.vlm.recognize_douyin_video_date(
+                video_shot, crop_ratio=tuple(date_crop)
+            )
+        except Exception as e:
+            logger.warning("识别视频发布日期失败(%s): %s", target, e)
+            raw = None
+        # 优先用 VLM 结合「今天」归一化后的 YYYY-MM-DD；失败时用 raw_text 兜底解析
+        raw_dict = raw if isinstance(raw, dict) else {}
+        publish_date = (
+            self._parse_publish_date(raw_dict.get("publish_date"))
+            or self._parse_publish_date(raw_dict.get("raw_text"))
+        )
+
+        # 这个页面只看发布时间：看完只点左上角返回按钮 / Esc 回主页，不做其他操作
+        if not self._return_to_profile_from_video(video_shot):
+            return True, "", {"aborted": True}
+
+        if publish_date is None:
+            logger.warning("未识别到第一个作品的发布日期(%s)，放行: %s", target, raw)
+            return True, "", {"publish_date": None}
+        min_date = self._video_date_min
+        ok = publish_date > min_date
+        reason = "" if ok else (
+            f"主页身份不符:作品发布日期{publish_date.isoformat()}<={min_date.isoformat()}"
+        )
+        logger.info("作品发布日期校验 %s: %s | %s", target, "通过" if ok else "跳过", reason)
+        return ok, reason, {"publish_date": publish_date.isoformat()}
+
+    def _return_to_profile_from_video(self, shot: str) -> bool:
+        """发布日期页专用返回：只点左上角返回按钮 / Esc，绝不点右侧评论/点赞按钮。"""
+        timeout = float(self.wait.get("after_click", 0.0) or 0.0)
+        cur = shot
+        for attempt in range(3):
+            pos = self._detect_video_back(cur)
+            if pos is None:
+                # 不盲点固定比例：不同页面返回按钮位置不同，交给 VLM 在左上角区域识别
+                loc = self.vlm.find_douyin_element(
+                    cur,
+                    "左上角的返回主页箭头或返回按钮（不是右侧评论/点赞图标）",
+                    crop_ratio=(0.0, 0.0, 0.14, 0.16),
+                )
+                if loc.get("found") and loc.get("center"):
+                    sx, sy = int(loc["center"][0]), int(loc["center"][1])
+                    try:
+                        with Image.open(cur) as img:
+                            iw, ih = img.size
+                        if sx <= iw * 0.14 and sy <= ih * 0.16:
+                            pos = (sx, sy)
+                    except Exception:
+                        pass
+            if pos:
+                bx, by = self.browser.douyin_screenshot_to_screen(*pos)
+                self._click(bx, by, "点击视频页返回主页按钮")
+            else:
+                self.action.press_key("esc", description="看完发布日期返回主页")
+            if self._wait_for({S_PROFILE}, "after_click", "返回主页") or timeout <= 0:
+                return True
+            nxt = self.browser.take_douyin_screenshot(
+                filename="dy_video_back_retry.png", quiet=True,
+            )
+            if nxt:
+                cur = nxt
+        logger.warning("看发布日期后未能返回主页，本轮中止，不点击右侧评论按钮")
+        self._feed_back_to_profile = True
+        return False
+
+    def _action_return_to_profile_only(self, shot: str) -> None:
+        """发布日期返回失败后的兜底状态：只尝试回主页，不打开评论区。"""
+        self._set_step("正在返回主页（不操作当前视频）...")
+        back = self._detect_video_back(shot)
+        if back:
+            bx, by = self.browser.douyin_screenshot_to_screen(*back)
+            self._click(bx, by, "点击视频页返回主页按钮")
+        else:
+            self.action.press_key("esc", description="返回主页")
+        self._wait_for({S_PROFILE}, "after_click", "返回主页")
+        self._note_no_progress()
+
+    def _skip_by_profile_filter(self, target: str, reason: str) -> None:
+        """主页身份校验未通过：跳过私信、标记去重、写统计与决策日志。"""
+        self._mark_processed(target)
+        self._bump("profile_filter_skipped")
+        self._bump("total_skipped")
+        self._add_decision(target, "skipped", reason)
+        self._update_plan(target, "skipped", reason)
+        self._update_click_event("skipped", skip_reason=reason)
+        self._set_step(f"主页身份校验未通过，跳过「{target}」：{reason}")
+        self._after_send = True  # 复用返回评论面板分支
+        self._pending_user = ""
+        self._from_inbox = False
+
+    def _next_message(
+        self, username: str, comment_text: str, matched_keyword: str,
+    ) -> tuple[str, str]:
+        """生成私信文本，返回 (实际发送文本, 模板名)。"""
+        if self._explicit_message:
+            return self.message, "启动参数"
+        if self.templates:
+            if self.template_strategy == "random":
+                tpl = random.choice(self.templates)
+            else:
+                tpl = self.templates[self._template_index % len(self.templates)]
+                self._template_index += 1
+            text = (
+                tpl["text"]
+                .replace("{username}", username or "")
+                .replace("{comment}", comment_text or "")
+                .replace("{video}", f"视频#{self._video_index}")
+            )
+            return text, tpl["name"]
+        # 无模板：用配置里的 message（保留原样，不做变量替换）
+        return self.message, ""
+
+    # ----------------- 抖音事件落库（失败只告警，不影响主流程） -----------------
+
+    def _record_click_event(
+        self, username: str, avatar_x: int, avatar_y: int, comment_text: str = "",
+        *, video_index: Optional[int] = None, intent_keyword: Optional[str] = None,
+        template_name: Optional[str] = None,
+    ) -> Optional[int]:
+        """真正点击头像前记录点击事件；dry_run 不写库"""
+        if self.dry_run:
+            return None
+        try:
+            return record_douyin_click(
+                username, avatar_x, avatar_y, comment_text,
+                account=self.account,
+                video_index=self._video_index if video_index is None else video_index,
+                intent_keyword="" if intent_keyword is None else intent_keyword,
+                template_name="" if template_name is None else template_name,
+            )
+        except Exception as e:
+            logger.warning("记录抖音点击事件失败(%s): %s", username, e)
+            return None
+
+    def _record_skipped_click_event(
+        self, username: str, avatar_x: int, avatar_y: int,
+        comment_text: str, reason: str,
+        *, video_index: Optional[int] = None, intent_keyword: Optional[str] = None,
+        template_name: Optional[str] = None,
+    ) -> None:
+        """重复用户等未点击场景也落一条 skipped 事件，便于历史显示未点击原因"""
+        if self.dry_run:
+            return
+        try:
+            event_id = record_douyin_click(
+                username, avatar_x, avatar_y, comment_text,
+                account=self.account,
+                video_index=self._video_index if video_index is None else video_index,
+                intent_keyword="" if intent_keyword is None else intent_keyword,
+                template_name="" if template_name is None else template_name,
+            )
+            if event_id:
+                update_douyin_click_result(event_id, "skipped", skip_reason=reason)
+        except Exception as e:
+            logger.warning("记录抖音跳过事件失败(%s): %s", username, e)
+
+    def _update_click_event(
+        self, status: str, skip_reason: Optional[str] = None,
+        panel_username: Optional[str] = None,
+        *, template_name: Optional[str] = None, intent_keyword: Optional[str] = None,
+        video_index: Optional[int] = None,
+    ) -> None:
+        """更新当前点击事件结果并清空引用"""
+        event_id = self._current_click_event_id
+        self._current_click_event_id = None
+        if self.dry_run or not event_id:
+            return
+        try:
+            update_douyin_click_result(
+                event_id, status, skip_reason=skip_reason, panel_username=panel_username,
+                template_name=template_name, intent_keyword=intent_keyword,
+                video_index=video_index,
+            )
+        except Exception as e:
+            logger.warning("更新抖音点击事件失败(event=%s): %s", event_id, e)
+
+    def _record_message(
+        self, username: str, message: str, panel_username: str = "",
+    ) -> None:
+        """记录私信并关联当前点击事件；dry_run 不写库"""
+        if self.dry_run:
+            self._current_click_event_id = None
+            return
+        event_id = self._current_click_event_id
+        self._current_click_event_id = None
+        try:
+            record_douyin_message(
+                username, message, status="sent",
+                account=self.account,
+                click_event_id=event_id,
+                panel_username=panel_username,
+                normalized_username=normalize_douyin_username(username),
+                video_index=self._pending_video_index,
+                intent_keyword=self._pending_intent_keyword,
+                template_name=self._pending_template_name,
+            )
+            if event_id:
+                update_douyin_click_result(
+                    event_id, "sent", panel_username=panel_username,
+                    template_name=self._pending_template_name,
+                    intent_keyword=self._pending_intent_keyword,
+                    video_index=self._pending_video_index,
+                )
+        except Exception as e:
+            logger.warning("记录抖音私信失败(%s): %s", username, e)
+        finally:
+            self._clear_pending_context()
+
+    def _clear_pending_context(self) -> None:
+        """清除本次点击对应的话术/营销上下文"""
+        self._pending_message = ""
+        self._pending_template_name = ""
+        self._pending_intent_keyword = ""
+        self._pending_comment_text = ""
+        self._pending_video_index = self._video_index
+
+    # ----------------- 主循环 -----------------
+
+    def _run_safe(self) -> None:
+        try:
+            self._run()
+            self._set_state(STATE_COMPLETED)
+            logger.info("抖音私信任务完成")
+        except Exception as e:
+            logger.exception("抖音私信任务异常终止")
+            with self._lock:
+                self._error = str(e)
+        finally:
+            with self._lock:
+                self._state = STATE_FAILED if self._error else self._state
+                self._ended_at = datetime.now().isoformat(timespec="seconds")
+
+    def _set_state(self, state: str) -> None:
+        with self._lock:
+            self._state = state
+
+    def _search_and_open_video(self) -> None:
+        """任务开始前按关键词检索并打开第一个搜索结果视频，随后交回主状态机点评论按钮。"""
+        kw = self.search_keyword
+        if not kw:
+            return
+        self._set_step(f"搜索关键词「{kw}」...")
+        shot = self.browser.take_douyin_screenshot(filename="dy_search_start.png")
+        if not shot:
+            logger.warning("搜索前截图失败，跳过关键词检索")
+            return
+
+        # 1. 点击顶部搜索框
+        loc = self.vlm.find_douyin_element(
+            shot,
+            "顶部中间的搜索框（写着「搜索你感兴趣的内容」，不是左侧菜单、不是评论输入框）",
+            crop_ratio=(0.25, 0.0, 0.68, 0.08),
+        )
+        if not loc.get("found") or not loc.get("center"):
+            logger.warning("未找到顶部搜索框，跳过关键词检索")
+            return
+        sx, sy = int(loc["center"][0]), int(loc["center"][1])
+        x, y = self.browser.douyin_screenshot_to_screen(sx, sy)
+        self._click(x, y, "点击顶部搜索框")
+        self._wait("after_click")
+
+        # 2. 先清空上次残留的关键词，再输入新关键词并回车检索
+        self.action.clear_input(description="清空搜索框旧关键词")
+        if not self.action.type_chinese(kw, description=f"输入搜索关键词-{kw}"):
+            logger.warning("输入搜索关键词失败，跳过关键词检索")
+            return
+        self.action.press_key("enter", description="提交搜索")
+        self._wait("after_open_comments")
+
+        # 3. 点开搜索结果的第一个视频：等卡片渲染出来后像素识别封面中心优先，
+        #    VLM 裁剪复核兜底，点击后校验是否进入详情页
+        shot = self._wait_for_search_results()
+        if not shot:
+            logger.warning("搜索结果截图失败，交回主流程")
+            return
+        pos = self._detect_search_first_video(shot) or self._vlm_find_search_first_video(shot)
+        if pos is None:
+            logger.warning("未找到第一个搜索结果视频，交回主流程处理当前界面")
+            return
+        for attempt in range(2):
+            sx, sy = pos
+            x, y = self.browser.douyin_screenshot_to_screen(sx, sy)
+            self._click(x, y, "点击搜索结果第一个视频")
+            self._wait("after_click")
+            nxt = self.browser.take_douyin_screenshot(filename="dy_search_opened.png", quiet=True)
+            if not (nxt and self._is_search_results_grid(nxt)):
+                break
+            logger.warning("点击后仍停留在搜索结果页，重新定位第一个视频（第 %d 次重试）", attempt + 1)
+            pos = self._vlm_find_search_first_video(shot) or self._detect_search_first_video(shot)
+            if pos is None:
+                break
+        self._set_step(f"已打开关键词「{kw}」的视频，准备进入评论区")
+
+    def _wait_for_search_results(self) -> Optional[str]:
+        """等搜索结果视频卡片渲染完成后再返回截图，避免刚回车就抓到加载中画面。"""
+        timeout = float(self.wait.get("after_open_comments", 0.0) or 0.0)
+        cur = self.browser.take_douyin_screenshot(filename="dy_search_result.png")
+        if not cur or timeout <= 0 or self._detect_search_first_video(cur) is not None:
+            return cur
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            time.sleep(0.15)
+            nxt = self.browser.take_douyin_screenshot(filename="dy_search_result_wait.png", quiet=True)
+            if nxt:
+                cur = nxt
+            if cur and self._detect_search_first_video(cur) is not None:
+                return cur
+        return cur
+
+    def _detect_search_first_video_arr(self, arr: np.ndarray) -> Optional[tuple[int, int]]:
+        """按像素结构识别搜索结果页第一个视频封面的中心（全图相对区域，无固定坐标）。
+
+        搜索结果封面是成块的彩色/明亮矩形（行均值高、行方差大），与深色页面背景、
+        分类标签、标题文字区分明显。先找第一行封面上下边界，再找该行最左侧连续
+        横向大块即第一张封面，返回其正中心，避免 VLM 落到卡片边缘或空白带。
+        """
+        h, w = arr.shape[:2]
+        bg = np.median(
+            arr[:max(4, int(h * 0.005)), :max(4, int(w * 0.005))].reshape(-1, 3),
+            axis=0,
+        ).astype(np.int16)
+        y0, y1 = int(h * 0.10), int(h * 0.55)
+        x1 = int(w * 0.95)
+        roi = arr[y0:y1, :x1].astype(np.int16)
+        row_mean = roi.mean(axis=(1, 2))
+        row_std = roi.std(axis=(1, 2))
+        cover_rows = np.where((row_mean > 55) & (row_std > 18))[0]
+        if cover_rows.size == 0:
+            return None
+        groups: list[tuple[int, int]] = []
+        start = prev = int(cover_rows[0])
+        for r in cover_rows[1:]:
+            r = int(r)
+            if r - prev > 3:
+                groups.append((start, prev))
+                start = r
+            prev = r
+        groups.append((start, prev))
+        groups = [g for g in groups if g[1] - g[0] >= int(h * 0.06)]
+        if not groups:
+            return None
+        ct, cb = groups[0]
+        # 用整段封面行的列占比找连续大块，避免封面里的深色画面把单行切成碎片
+        band = roi[ct:cb + 1]
+        col_frac = (np.abs(band - bg).max(axis=2) > 25).mean(axis=0)
+        mask = col_frac > 0.5
+        runs: list[tuple[int, int]] = []
+        left: Optional[int] = None
+        for x, v in enumerate(mask):
+            if v and left is None:
+                left = x
+            elif not v and left is not None:
+                if x - left >= int(w * 0.08):
+                    runs.append((left, x))
+                left = None
+        if left is not None and len(mask) - left >= int(w * 0.08):
+            runs.append((left, len(mask)))
+        if not runs:
+            return None
+        lx, rx = runs[0]
+        if rx - lx < int(w * 0.10):
+            return None
+        return (lx + rx) // 2, y0 + (ct + cb) // 2
+
+    def _detect_search_first_video(self, shot: str) -> Optional[tuple[int, int]]:
+        try:
+            with Image.open(shot) as img:
+                arr = np.asarray(img.convert("RGB"))
+            pos = self._detect_search_first_video_arr(arr)
+            if pos is not None:
+                logger.info("像素识别搜索结果第一个视频封面中心: (%d,%d)", pos[0], pos[1])
+            return pos
+        except Exception as e:
+            logger.warning("搜索结果第一个视频像素检测失败: %s", e)
+            return None
+
+    def _vlm_find_search_first_video(self, shot: str) -> Optional[tuple[int, int]]:
+        """VLM 裁剪复核：只在大概率含第一张封面的左上区域找，并校验坐标落在该区域内。"""
+        crop_ratio = (0.0, 0.10, 0.28, 0.50)
+        loc = self.vlm.find_douyin_element(
+            shot,
+            "第一行最左侧第一个视频封面（带播放时长和点赞数的大图）的正中央，不是左上角返回箭头、不是顶部分类标签、不是相关搜索词条",
+            crop_ratio=crop_ratio,
+        )
+        if not loc.get("found") or not loc.get("center"):
+            return None
+        cx, cy = int(loc["center"][0]), int(loc["center"][1])
+        try:
+            with Image.open(shot) as img:
+                w, h = img.size
+            x0, y0, x1, y1 = int(w * crop_ratio[0]), int(h * crop_ratio[1]), int(w * crop_ratio[2]), int(h * crop_ratio[3])
+            if not (x0 <= cx <= x1 and y0 <= cy <= y1):
+                logger.warning("VLM 第一个视频定位超出裁剪范围，忽略: (%d,%d)", cx, cy)
+                return None
+        except Exception:
+            pass
+        logger.info("VLM 识别搜索结果第一个视频封面中心: (%d,%d)", cx, cy)
+        return cx, cy
+
+    def _is_search_results_grid(self, shot: str) -> bool:
+        """判断点击后是否仍停留在搜索结果网格，用于决定是否需要重试。"""
+        try:
+            with Image.open(shot) as img:
+                arr = np.asarray(img.convert("RGB"))
+            return (self._detect_search_first_video_arr(arr) is not None
+                    and self._detect_feed_comment_icon_arr(arr) is None)
+        except Exception:
+            return False
+
+    def _run(self) -> None:
+        # 今日上限（数据库为准）
+        try:
+            today_sent = get_douyin_today_count(self.account or None)
+        except Exception as e:
+            logger.warning("读取今日私信数失败，按 0 处理: %s", e)
+            today_sent = 0
+        remaining = max(0, self.daily_limit - today_sent)
+        logger.info("今日已私信 %d 条，上限 %d，剩余 %d 条", today_sent, self.daily_limit, remaining)
+        if remaining <= 0:
+            self._set_step("今日私信已达上限，无需继续")
+            return
+
+        # 前置：找到抖音窗口并前置
+        if not self.dry_run:
+            self._set_step("前置检测：查找并前置抖音窗口...")
+            if not self.browser.find_douyin_window():
+                raise RuntimeError("未找到抖音电脑版窗口，请先打开抖音并停在视频界面")
+            self.browser.bring_douyin_to_front()
+            time.sleep(0.5)
+            if self.vlm.mode == "disabled":
+                raise RuntimeError("抖音流程依赖 VLM 识别界面状态，请在设置中启用 VLM（ollama/remote）")
+
+        # 启动时填写了关键词：先检索并打开第一个结果视频，再进入主状态机点评论按钮
+        if self.search_keyword and not self.dry_run:
+            self._search_and_open_video()
+
+        # dry_run：走同一套状态机代码路径，但用模拟状态推进（无真实点击时界面不会变化）
+        for iteration in range(1, self.max_iterations + 1):
+            if self._is_stopped():
+                logger.info("收到停止信号，提前结束（第 %d 轮）", iteration - 1)
+                break
+            if self._stats["total_applied"] >= remaining:
+                logger.info("达到本轮私信上限 %d，停止", remaining)
+                break
+
+            with self._lock:
+                self._stats["iterations"] = iteration
+            logger.info("===== 抖音第 %d/%d 轮 =====", iteration, self.max_iterations)
+
+            if self.dry_run:
+                self._run_dry_iteration(iteration)
+            else:
+                self._run_real_iteration(iteration)
+
+            time.sleep(0.05)
+
+        self._set_step(
+            f"任务结束：本轮发送 {self._stats['total_applied']} 条私信，"
+            f"跳过 {self._stats['total_skipped']} 个"
+        )
+        logger.info(
+            "抖音私信汇总: 轮次=%d, 发送=%d, 扫描=%d, 跳过=%d(重复=%d,失败=%d)",
+            self._stats["iterations"], self._stats["sent_count"],
+            self._stats["scanned_count"], self._stats["total_skipped"],
+            self._stats["duplicate_skipped"], self._stats["failed_skipped"],
+        )
+
+    def _run_real_iteration(self, iteration: int) -> None:
+        """真实模式：截图 -> 识别状态 -> 按状态执行一步动作
+
+        状态识别优先走本地像素分类（numpy，约 30ms，不耗网络/VLM），命中
+        comments/profile/dm 时直接使用；未命中（feed、弹窗、异常界面）再回退 VLM。
+        """
+        shot = self._take_shot(f"dy_{iteration}.png")
+        if not shot:
+            return
+
+        username = ""
+        pixel_state = self._classify_pixel_state(shot)
+        # 没点过主页私信按钮前，不能因为底部有输入框就把评论区当成私信面板；
+        # 检测到评论 tab 红线或评论头像列时强制按评论区处理，保证先点头像。
+        if (pixel_state in (S_DM, S_DM_INBOX)
+                and not self._dm_expected and not self._after_send
+                and self._looks_like_comments_panel(shot)):
+            logger.info("[dy-%d] 未点过私信按钮，按评论区头像列处理（忽略底部输入框）", iteration)
+            pixel_state = S_COMMENTS
+        if pixel_state:
+            state = S_DM if pixel_state == S_DM_INBOX else pixel_state
+            logger.info("[dy-%d] 当前状态: %s（像素识别，跳过 VLM）", iteration, pixel_state)
+            # 从主页中途接手等场景没有 pending 用户名：仍走 VLM 取用户名，保持原行为
+            if state == S_PROFILE and not self._after_send and not self._pending_user:
+                state_result = self.vlm.detect_douyin_state(shot)
+                if "error" not in state_result:
+                    username = str(state_result.get("username", "") or "").strip()
+                    state = str(state_result.get("state", state)).lower() or state
+                    logger.info("[dy-%d] 回退 VLM 取用户名: state=%s username=%s",
+                                iteration, state, username)
+            else:
+                state_result = {"state": state, "username": "", "source": "pixel"}
+        else:
+            state_result = self.vlm.detect_douyin_state(shot)
+            if "error" in state_result:
+                logger.warning("状态识别失败: %s", state_result["error"])
+                self._note_no_progress()
+                return
+            state = str(state_result.get("state", S_OTHER)).lower()
+            username = str(state_result.get("username", "") or "").strip()
+            logger.info("[dy-%d] 当前状态: %s, username=%s", iteration, state, username)
+        self._last_state = state
+        # 页面-动作契约：主分发只允许执行本状态对应的动作
+        allowed_action = PAGE_ACTION_CONTRACT.get(state, "recover_only")
+        logger.debug("[dy-%d] 页面契约: %s -> %s", iteration, state, allowed_action)
+
+        if state in (S_LOGIN, S_CAPTCHA):
+            raise RuntimeError(f"抖音需要人工处理：{state}（请登录后重试）")
+
+        # 动作契约硬约束：没点过主页「私信」按钮就绝不允许进入私信发送分支。
+        # 若当前确实停在私信面板/消息列表，先纠正退回评论区，避免把评论输入框或
+        # 误触的旧会话当成目标用户发消息。
+        if (state in (S_DM, S_DM_INBOX)
+                and not self._dm_expected and not self._after_send
+                and not self._pending_user):
+            self._recover_to_safe_state(
+                shot, "未点击主页私信按钮却进入私信面板",
+            )
+            return
+
+        if state == S_FEED:
+            if self._feed_back_to_profile:
+                self._feed_back_to_profile = False
+                self._action_return_to_profile_only(shot)
+            else:
+                self._action_open_comments(shot)
+        elif state == S_COMMENTS:
+            self._action_pick_commenter(shot)
+        elif state == S_PROFILE:
+            self._action_on_profile(shot, username)
+        elif state == S_DM:
+            if self._after_send:
+                self._action_close_dm(shot)
+            else:
+                self._action_send_dm(shot, username)
+        else:
+            # VLM 有时把消息列表/私信面板误判为 other：仅在点过私信按钮后用确定性检测兜底
+            if not self._after_send and (self._dm_expected or self._pending_user):
+                inbox_pt = self._detect_dm_inbox(shot)
+                input_pt, _ = self._detect_dm_input_send(shot) if inbox_pt is None else (None, None)
+                if inbox_pt is not None or input_pt is not None:
+                    logger.info("状态误判为 %s，但检测到私信面板，按 dm 处理", state)
+                    self._action_send_dm(shot, username)
+                    return
+            # 未知界面：统一纠正回安全页面，不做任何业务点击
+            self._recover_to_safe_state(shot, "未知界面")
+
+    # ----------------- 兜底：截图失败 / 动作后校验 / 误点纠正 -----------------
+
+    def _take_shot(self, filename: str, quiet: bool = False) -> Optional[str]:
+        """截图失败时重新前置抖音窗口并重试；连续失败达到阈值则明确报错停止。"""
+        for attempt in range(3):
+            shot = self.browser.take_douyin_screenshot(filename=filename, quiet=quiet)
+            if shot:
+                self._shot_fail_streak = 0
+                return shot
+            logger.warning("截图失败（第 %d 次），重新前置窗口后重试", attempt + 1)
+            if not self.dry_run:
+                self.browser.bring_douyin_to_front(throttle=0)
+            time.sleep(0.3)
+        self._shot_fail_streak += 1
+        if self._shot_fail_streak >= 3:
+            msg = "连续 3 轮截图失败（抖音窗口可能最小化、被遮挡或无录屏权限），任务停止"
+            logger.error(msg)
+            with self._lock:
+                self._stop_requested = True
+                self._error = msg
+        self._note_no_progress()
+        return None
+
+    def _verify_state(self, expected: set[str], timeout_key: str, label: str) -> bool:
+        """动作后校验是否进入预期页面；未进入则触发统一纠正。
+
+        测试中 wait 全为 0 或 dry_run 时直接放行，避免零等待环境误触发纠正。
+        """
+        timeout = float(self.wait.get(timeout_key, 0.0) or 0.0)
+        if self.dry_run or timeout <= 0:
+            return True
+        if self._wait_for(expected, timeout_key, label):
+            return True
+        logger.warning("%s 后未进入预期页面 %s，触发误点纠正", label, sorted(expected))
+        self._recover_to_safe_state("", f"{label}后页面未切换")
+        return False
+
+    def _recover_to_safe_state(self, shot: str, reason: str) -> bool:
+        """误点/异常页面统一纠正：退回评论区或视频流，并清理易串号的上下文。"""
+        logger.warning("误点纠正：%s", reason)
+        self._set_step(f"误点纠正：{reason}，正在退回安全页面...")
+        self._bump("recovered_count")
+        # 未发送就中止时，把本次点头像产生的点击事件收尾，避免历史留下悬空记录
+        self._update_click_event("failed", skip_reason=reason)
+        self._dm_expected = False
+        self._after_send = False
+        self._from_inbox = False
+        self._pending_user = ""
+        self._comments_cache = None
+        self._clear_pending_context()
+
+        cur = shot or self.browser.take_douyin_screenshot(
+            filename="dy_recover_start.png", quiet=True,
+        )
+        for _ in range(3):
+            if not cur:
+                break
+            st = self._classify_pixel_state(cur)
+            if st in (S_COMMENTS, S_FEED):
+                logger.info("误点纠正完成，已回到安全页面: %s", st)
+                self._reset_progress()
+                return True
+            if st in (S_DM, S_DM_INBOX):
+                pos = self._detect_dm_close_x(cur)
+                if pos:
+                    cx, cy = self.browser.douyin_screenshot_to_screen(*pos)
+                    self._click(cx, cy, "误点纠正：关闭私信面板")
+                else:
+                    self.action.press_key("esc", description="误点纠正：退出私信面板")
+            elif st == S_PROFILE:
+                pos = self._detect_profile_back(cur)
+                if pos:
+                    cx, cy = self.browser.douyin_screenshot_to_screen(*pos)
+                    self._click(cx, cy, "误点纠正：返回评论区")
+                else:
+                    self.action.press_key("esc", description="误点纠正：返回评论区")
+            else:
+                self.action.press_key("esc", description="误点纠正：返回上一页")
+            self._wait("after_click")
+            cur = self.browser.take_douyin_screenshot(
+                filename="dy_recover.png", quiet=True,
+            )
+        logger.warning("误点纠正 3 次仍未回到安全页面，计入无进展")
+        self._note_no_progress()
+        return False
+
+    # ----------------- 各状态动作 -----------------
+
+    def _detect_feed_comment_icon_arr(self, arr: np.ndarray) -> Optional[tuple[int, int]]:
+        """确定性检测视频页右侧竖排白色图标中的评论气泡（爱心与收藏之间）。
+
+        推荐页和搜索详情页的图标高度不同，不再写死 60% 比例，而是按竖排图标顺序定位：
+        5 个图标为 [AI, 爱心, 评论, 收藏, 分享]；若头像无红点被一并识别则为 6 个。
+        """
+        h, w = arr.shape[:2]
+        roi = (int(w * 0.95), int(h * 0.35), int(w * 0.99), int(h * 0.85))
+        comps = self._bright_clusters_arr(arr, roi, thr=190)
+        cands = [
+            c for c in comps
+            if 80 <= c[0] <= 1200
+            and 0.008 * w <= (c[3] - c[1]) <= 0.030 * w
+            and 0.008 * w <= (c[4] - c[2]) <= 0.030 * w
+        ]
+        cands.sort(key=lambda c: c[6])
+        merged: list = []
+        for c in cands:
+            if merged and abs(c[6] - merged[-1][6]) < int(h * 0.03):
+                continue
+            merged.append(c)
+        if len(merged) == 5:
+            icon = merged[2]
+        elif len(merged) == 6:
+            icon = merged[3]
+        else:
+            return None
+        return icon[5], icon[6]
+
+    def _detect_feed_comment_icon(self, shot: str) -> Optional[tuple[int, int]]:
+        try:
+            with Image.open(shot) as img:
+                arr = np.asarray(img.convert("RGB"))
+            pos = self._detect_feed_comment_icon_arr(arr)
+            if pos is not None:
+                logger.info("检测到右侧评论图标: center=(%d,%d)", pos[0], pos[1])
+            return pos
+        except Exception as e:
+            logger.warning("右侧评论图标像素检测失败: %s", e)
+            return None
+
+    def _action_open_comments(self, shot: str) -> None:
+        """feed：点击视频右侧评论图标打开评论面板（兼容推荐页与搜索详情页）"""
+        self._set_step("视频界面：打开评论区...")
+        detected = self._detect_feed_comment_icon(shot)
+        if detected:
+            sx, sy = detected
+        else:
+            loc = self.vlm.find_douyin_element(
+                shot,
+                "右侧操作栏里爱心点赞图标正下方的圆角对话气泡评论图标（气泡下方有评论数字；不是头像、不是爱心、不是星星）",
+                crop_ratio=tuple(self.crop["feed_actions"]),
+            )
+            if not loc.get("found") or not loc.get("center"):
+                # 不盲点固定比例：各页面右侧图标排布不同，识别不到就等下一轮重新识别
+                logger.warning("未找到评论图标，不盲点固定坐标，等待下一轮重新识别")
+                self._note_no_progress()
+                return
+            sx, sy = int(loc["center"][0]), int(loc["center"][1])
+        x, y = self.browser.douyin_screenshot_to_screen(sx, sy)
+        self._click(x, y, "打开评论区")
+        self._verify_state({S_COMMENTS}, "after_open_comments", "打开评论区")
+
+    def _detect_comment_avatars_arr(self, arr: np.ndarray) -> list[tuple[int, int]]:
+        """在评论面板裁剪图左侧列直接检测圆形头像色块，返回真实圆心（从上到下）。
+
+        头像在评论面板里是固定一列的圆形彩色块：按「近圆形 + 与暗背景有色差 +
+        头像量级尺寸」连通块检测，不再用「距顶部多少」「亮条高度落在哪个区间」
+        这类硬条件去卡头像。尺寸按裁剪宽度取比例，换分辨率/窗口大小自动适配。
+        """
+        h, w = arr.shape[:2]
+        x0, x1 = int(w * 0.04), int(w * 0.22)
+        y0, y1 = int(h * 0.08), int(h * 0.97)
+        if y1 <= y0 or x1 <= x0:
+            return []
+        sub = arr[y0:y1, x0:x1].astype(np.int16)
+        bg = np.median(sub.reshape(-1, 3), axis=0)
+        mask = (np.abs(sub - bg).max(axis=2) > 25) & (sub.max(axis=2) > 45)
+        if not mask.any():
+            return []
+        from scipy import ndimage
+
+        labels, num = ndimage.label(mask, structure=np.ones((3, 3), dtype=int))
+        if num == 0:
+            return []
+        min_side = max(16, int(w * 0.05))
+        max_side = int(w * 0.16)
+        centers: list[tuple[int, int]] = []
+        for sl in ndimage.find_objects(labels):
+            if sl is None:
+                continue
+            ys, xs = sl
+            bw, bh = xs.stop - xs.start, ys.stop - ys.start
+            if (0.55 <= bw / max(1, bh) <= 1.8
+                    and min_side <= bw <= max_side
+                    and min_side <= bh <= max_side):
+                centers.append((x0 + (xs.start + xs.stop) // 2,
+                                y0 + (ys.start + ys.stop) // 2))
+        centers.sort(key=lambda p: p[1])
+        return centers
+
+    def _wait_for_comments_loaded(self, shot: str) -> str:
+        """轮询等待评论区头像渲染完成，避免「加载中」时误滚动跳过前几条评论。"""
+        timeout = float(self.wait.get("after_open_comments", 0.0) or 0.0)
+        if self.dry_run or timeout <= 0:
+            return shot
+
+        def has_avatars(path: str) -> bool:
+            try:
+                with Image.open(path) as img:
+                    arr = np.asarray(img.convert("RGB"))
+                crop = arr[:, int(arr.shape[1] * float(self.crop["comment_panel"][0])):]
+                return bool(self._detect_comment_avatars_arr(crop))
+            except Exception:
+                return False
+
+        if has_avatars(shot):
+            return shot
+        cur = shot
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            time.sleep(0.15)
+            nxt = self.browser.take_douyin_screenshot(filename="dy_comments_wait.png", quiet=True)
+            if nxt:
+                cur = nxt
+            if has_avatars(cur):
+                logger.info("评论区头像已渲染，开始识别")
+                return cur
+        logger.warning("等待评论区头像渲染超时(%.1fs)，按当前画面继续", timeout)
+        return cur
+
+    def _detect_comment_avatars(self, crop_path: str) -> list[tuple[int, int]]:
+        """在评论面板裁剪图左侧列用亮度检测头像圆心（VLM 返回的 y 坐标偏差较大）。"""
+        try:
+            with Image.open(crop_path) as img:
+                arr = np.asarray(img.convert("RGB"))
+            centers = self._detect_comment_avatars_arr(arr)
+            if centers:
+                logger.info("检测到评论头像 %d 个: %s", len(centers), centers)
+            return centers
+        except Exception as e:
+            logger.warning("评论头像检测失败，回退 VLM 坐标: %s", e)
+            return []
+
+    @staticmethod
+    def _avatars_key(detected: list[tuple[int, int]]) -> list[int]:
+        """头像列特征：只取 y 坐标（x 固定为头像列，滚动体现为 y 变化）"""
+        return sorted(int(y) for _x, y in detected)
+
+    @staticmethod
+    def _avatars_same(a: list[int], b: list[int], tol: int = 12) -> bool:
+        """两屏头像列是否同一位置（数量相同且各 y 差在 tol 内）"""
+        if len(a) != len(b) or not a:
+            return False
+        return all(abs(x - y) <= tol for x, y in zip(a, b))
+
+    def _action_pick_commenter(self, shot: str) -> None:
+        """comments：识别评论者，挑一个未私信过的，点其头像"""
+        # 当前视频处理到上限 → 切下一个视频，不在本视频继续滚动评论
+        if self.users_per_video > 0 and self._video_processed_count >= self.users_per_video:
+            self._switch_to_next_video()
+            return
+
+        self._set_step("评论面板：识别评论用户...")
+        # 刚打开评论区时可能仍是「加载中」：等头像渲染出来再识别，
+        # 否则会误判为本屏无用户而滚动，直接跳过最前面的几条评论。
+        shot = self._wait_for_comments_loaded(shot)
+        crop_path, ox, oy = self._crop(shot, tuple(self.crop["comment_panel"]))
+
+        # 先做像素检测（约 30ms），用于配对与识别缓存 key
+        try:
+            with Image.open(crop_path) as _img:
+                crop_w, crop_h = _img.size
+        except Exception:
+            crop_w, crop_h = 0, 0
+        detected = self._detect_comment_avatars(crop_path)
+        avatars_key = self._avatars_key(detected)
+        tol = max(90.0, crop_h * 0.12) if crop_h else 0.0
+
+        cache_hit = (
+            self._comments_cache is not None
+            and self._avatars_same(self._comments_cache[0], avatars_key)
+        )
+        if cache_hit:
+            comments = [dict(c) for c in self._comments_cache[1]]
+            logger.info("评论识别命中缓存（同屏 %d 个头像，跳过 VLM）", len(avatars_key))
+        else:
+            result = self.vlm.recognize_douyin_comments(crop_path)
+            comments = result.get("comments", []) if isinstance(result, dict) else []
+            if not comments and detected:
+                logger.warning("检测到 %d 个头像但评论识别为空，重试一次 VLM", len(detected))
+                result = self.vlm.recognize_douyin_comments(crop_path)
+                comments = result.get("comments", []) if isinstance(result, dict) else []
+            if not comments:
+                logger.info("评论面板未识别到用户，向下滚动加载更多")
+                self._scroll_comments()
+                self._note_no_progress()
+                return
+            # 缓存原始识别结果（头像列坐标 key -> 昵称+归一化坐标），下次同屏直接复用
+            self._comments_cache = (list(avatars_key), [dict(c) for c in comments])
+
+        # VLM 返回的 avatar_center 是 0~1000 归一化坐标（误差也大），且可能包含被顶部
+        # 裁掉一半、头像列检测不到的评论；因此换算成像素后按 y 最近邻匹配头像列检测结果，
+        # 匹配不上的评论直接跳过——不能按序号覆盖（少检一个头像会整列错位点到别人）。
+        # 缓存的也是这份原始结果，头像列相同 → 配对结果相同，逻辑幂等。
+        paired: list[dict] = []
+        for c in comments:
+            cc = dict(c)
+            center = cc.get("avatar_center")
+            try:
+                rx, ry = float(center[0]), float(center[1])
+            except (TypeError, ValueError, IndexError):
+                continue
+            if crop_w and crop_h and rx <= 1000 and ry <= 1000:
+                px, py = rx * crop_w / 1000.0, ry * crop_h / 1000.0
+            else:
+                px, py = rx, ry
+            if detected:
+                nearest = min(detected, key=lambda d: abs(d[1] - py))
+                if abs(nearest[1] - py) > tol:
+                    logger.info(
+                        "评论「%s」头像不在可见头像列（换算 y=%.0f，最近头像 y=%d），跳过",
+                        cc.get("username", ""), py, nearest[1],
+                    )
+                    continue
+                cc["avatar_center"] = [nearest[0], nearest[1]]
+            else:
+                cc["avatar_center"] = [int(round(px)), int(round(py))]
+            paired.append(cc)
+        comments = paired
+
+        # 候选元组：(用户名, x, y, 评论正文, 命中意向词)
+        candidates: list[tuple[str, int, int, str, str]] = []
+        for c in comments:
+            name = str(c.get("username", "") or "").strip()
+            if not name or self._is_processed(name):
+                continue
+            center = c.get("avatar_center")
+            try:
+                ax, ay = int(center[0]) + ox, int(center[1]) + oy
+            except (TypeError, ValueError, IndexError):
+                self._bump("no_position_skipped")
+                continue
+            comment_text = str(
+                c.get("comment_text") or c.get("comment") or c.get("text") or ""
+            )
+            # 意向筛选：不命中的用户本轮跳过，不进入候选列表
+            matched, keyword = self._comment_intent_match(comment_text)
+            if not matched:
+                self._mark_processed(name)  # 避免同屏反复跳过
+                self._bump("intent_skipped")
+                self._bump("total_skipped")
+                reason = f"未命中意向关键词:{keyword}" if keyword else "未命中意向关键词"
+                self._add_decision(name, "skipped", reason)
+                self._update_plan(name, "skipped", reason)
+                self._record_skipped_click_event(
+                    name, ax, ay, comment_text, reason,
+                    video_index=self._video_index, intent_keyword=keyword,
+                )
+                logger.info("用户 %s 评论「%s」未命中意向关键词(%s)，跳过",
+                            name, comment_text, keyword)
+                continue
+            candidates.append((name, ax, ay, comment_text, keyword))
+
+        if not candidates:
+            logger.info("本屏评论用户均已处理或未命中意向，向下滚动加载更多")
+            self._scroll_comments()
+            self._note_no_progress()
+            return
+
+        self._bump("scanned_count", len(comments))
+
+        # 数据库二次去重：逐个候选过滤，挑第一个 N 天内未私信过的用户。
+        # 关键：不能只看第一个候选就 return——否则首个已私信用户会卡住整屏，
+        # 后面未私信的用户永远得不到处理（只能等滚动，可能滚过头漏人）。
+        fresh: list[tuple[str, int, int, str, str]] = []
+        for name, ax, ay, comment_text, keyword in candidates:
+            try:
+                if is_douyin_user_messaged_recently(
+                    name, self.dedup_days, account=self.account or None,
+                ):
+                    self._mark_processed(name)
+                    self._bump("duplicate_skipped")
+                    self._bump("total_skipped")
+                    self._add_decision(name, "skipped", "重复用户")
+                    self._update_plan(name, "skipped", "重复用户")
+                    # 未点击也落一条事件，历史可显示未点击原因
+                    self._record_skipped_click_event(
+                        name, ax, ay, comment_text, "重复用户",
+                        video_index=self._video_index, intent_keyword=keyword,
+                    )
+                    logger.info("用户 %s %d 天内已私信，跳过", name, self.dedup_days)
+                    continue
+            except Exception as e:
+                logger.warning("去重查询失败(%s，按未私信处理): %s", name, e)
+            fresh.append((name, ax, ay, comment_text, keyword))
+
+        if not fresh:
+            logger.info("本屏评论用户均为重复私信，向下滚动加载更多")
+            self._scroll_comments()
+            self._note_no_progress()
+            return
+
+        # 回到评论区、确认要点下一个头像时补齐本周期剩余等待，
+        # 让「点头像 → 返回评论区 → 点下一个」的整体间隔稳定落在 cycle_min~cycle_max。
+        self._wait_cycle_budget()
+        if self._stop_requested:
+            return
+
+        self._set_plan([c[0] for c in fresh[:10]])
+        name, ax, ay, comment_text, keyword = fresh[0]
+
+        # 点击前生成话术：模板轮转与 video_index 绑定本次点击，发送时直接用这份文本。
+        text, template_name = self._next_message(name, comment_text, keyword)
+        self._pending_message = text
+        self._pending_template_name = template_name
+        self._pending_intent_keyword = keyword
+        self._pending_comment_text = comment_text
+        self._pending_video_index = self._video_index
+
+        x, y = self.browser.douyin_screenshot_to_screen(ax, ay)
+        self._set_step(f"点击用户「{name}」的头像进入主页")
+        # 真正点击前落库：点击事件 id 保存到当前上下文，发送时再关联
+        self._current_click_event_id = self._record_click_event(
+            name, ax, ay, comment_text,
+            video_index=self._video_index, intent_keyword=keyword,
+            template_name=template_name,
+        )
+        self._begin_cycle()
+        self._click(x, y, f"点击头像-{name}")
+        self._bump("clicked_count")
+        self._video_processed_count += 1
+        with self._lock:
+            self._stats["current_video_processed"] = self._video_processed_count
+        self._pending_user = name
+        self._update_plan(name, "applying")
+        self._verify_state({S_PROFILE}, "after_avatar", f"进入「{name}」主页")
+        self._reset_progress()
+
+    def _begin_cycle(self) -> None:
+        """点击头像时开启一个随机时长周期；开关关闭时不控节奏。"""
+        if self.dry_run or not self.cycle_enabled or self.cycle_max_seconds <= 0:
+            self._cycle_started_at = None
+            self._cycle_target = 0.0
+            return
+        self._cycle_started_at = time.monotonic()
+        self._cycle_target = random.uniform(self.cycle_min_seconds, self.cycle_max_seconds)
+        logger.info(
+            "本轮节奏目标 %.1fs（配置 %.1f~%.1fs）",
+            self._cycle_target, self.cycle_min_seconds, self.cycle_max_seconds,
+        )
+
+    def _wait_cycle_budget(self) -> None:
+        """回到评论区后补齐剩余周期时长，分段 sleep 以便及时响应停止请求。"""
+        if self._cycle_started_at is None:
+            return
+        try:
+            remain = self._cycle_target - (time.monotonic() - self._cycle_started_at)
+            if remain > 0.05 and not self._stop_requested:
+                self._set_step(f"节奏等待 {remain:.1f}s 后点击下一个头像...")
+                deadline = time.monotonic() + remain
+                while not self._stop_requested:
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        break
+                    time.sleep(min(0.2, left))
+                logger.info("周期补齐等待 %.1fs（目标 %.1fs）", remain, self._cycle_target)
+        finally:
+            self._cycle_started_at = None
+            self._cycle_target = 0.0
+
+    def _detect_profile_dm_button_arr(self, arr: np.ndarray) -> Optional[tuple[int, int]]:
+        """向量化检测个人主页右上角灰色「私信」按钮，返回全图坐标 (x, y) 或 None。"""
+        h, w = arr.shape[:2]
+        x0, x1 = int(w * 0.70), w
+        y0, y1 = int(h * 0.10), int(h * 0.26)
+        rw, rh = x1 - x0, y1 - y0
+        if rw < 50 or rh < 30:
+            return None
+        roi = arr[y0:y1, x0:x1].astype(np.int16)
+        r, g, b = roi[..., 0], roi[..., 1], roi[..., 2]
+        v = (r + g + b) / 3.0
+        mx = np.maximum(np.maximum(r, g), b)
+        mn = np.minimum(np.minimum(r, g), b)
+        mask = ((v >= 75.0) & (v <= 170.0) & ((mx - mn) <= 16) & ((b - r) <= 16))
+        if not mask.any():
+            return None
+        from scipy import ndimage
+
+        labels, num = ndimage.label(mask)  # 默认 4 邻域，与原实现一致
+        if num == 0:
+            return None
+        counts = np.bincount(labels.ravel())
+        objs = ndimage.find_objects(labels)
+        min_area = max(400, int(w * h * 0.0004))
+        min_w, max_w = int(w * 0.02), int(w * 0.12)
+        min_h, max_h = int(h * 0.015), int(h * 0.08)
+        best_key = -1
+        best: Optional[tuple[int, int, int]] = None  # (cx, cy, area)
+        for lb in range(1, num + 1):
+            area = int(counts[lb])
+            if area < min_area:
+                continue
+            sl = objs[lb - 1]
+            ys, xs = sl
+            minx, maxx = xs.start, xs.stop - 1
+            miny, maxy = ys.start, ys.stop - 1
+            bw, bh = maxx - minx + 1, maxy - miny + 1
+            if not (min_w <= bw <= max_w and min_h <= bh <= max_h):
+                continue
+            key = minx + maxx
+            if key > best_key:
+                best_key = key
+                best = ((minx + maxx) // 2, (miny + maxy) // 2, area)
+        if best is None:
+            return None
+        return x0 + best[0], y0 + best[1]
+
+    def _detect_profile_dm_button(self, shot: str) -> Optional[tuple[int, int]]:
+        """在个人主页截图右上区域检测灰色「私信」按钮（VLM 对该按钮坐标定位不稳定）。
+
+        做法：在右上 ROI 内找中性灰（低饱和、亮度 75~170）像素的连通域，按宽高/面积过滤出按钮块；
+        若「关注」已变成灰色「已关注」而出现多个候选，取最右侧（最靠近右边缘）的一个。
+        返回全图坐标 (x, y)；检测不到返回 None。
+        """
+        try:
+            with Image.open(shot) as img:
+                arr = np.asarray(img.convert("RGB"))
+            pos = self._detect_profile_dm_button_arr(arr)
+            if pos is not None:
+                logger.info("检测到个人主页私信按钮: center=(%d,%d)", pos[0], pos[1])
+            return pos
+        except Exception as e:
+            logger.warning("个人主页私信按钮检测失败，回退 VLM: %s", e)
+            return None
+
+    @staticmethod
+    def _bright_clusters_arr(
+        arr: np.ndarray, roi: tuple[int, int, int, int], thr: int,
+    ) -> list[tuple[int, int, int, int, int, int, int]]:
+        """在 ROI 内找中性亮色像素的 8 邻域连通块（步长 2 采样，向量化）。
+
+        返回 [(采样像素数, minx, miny, maxx, maxy, cx, cy), ...]（全图坐标）。
+        """
+        h, w = arr.shape[:2]
+        x0, y0, x1, y1 = roi
+        xa, xb = max(0, x0), min(w, x1)
+        ya, yb = max(0, y0), min(h, y1)
+        if xb <= xa or yb <= ya:
+            return []
+        sub = arr[ya:yb:2, xa:xb:2].astype(np.int16)
+        mn = sub.min(axis=2)
+        mx = sub.max(axis=2)
+        mask = (mn >= thr) & ((mx - mn) <= 22)
+        if not mask.any():
+            return []
+        from scipy import ndimage
+
+        labels, num = ndimage.label(mask, structure=np.ones((3, 3), dtype=int))
+        if num == 0:
+            return []
+        counts = np.bincount(labels.ravel())
+        objs = ndimage.find_objects(labels)
+        comps: list[tuple[int, int, int, int, int, int, int]] = []
+        for lb in range(1, num + 1):
+            sl = objs[lb - 1]
+            ys, xs = sl
+            minx = xa + xs.start * 2
+            maxx = xa + (xs.stop - 1) * 2
+            miny = ya + ys.start * 2
+            maxy = ya + (ys.stop - 1) * 2
+            comps.append((
+                int(counts[lb]), minx, miny, maxx, maxy,
+                (minx + maxx) // 2, (miny + maxy) // 2,
+            ))
+        return comps
+
+    def _detect_dm_close_x_arr(self, arr: np.ndarray) -> Optional[tuple[int, int]]:
+        h, w = arr.shape[:2]
+        # 两种私信面板布局：主页叠加面板 X 约在 (0.975w, 0.087h)；视频详情页叠加面板
+        # X 在右上角标题栏约 (0.98w, 0.022h)。取右上区域最右侧的亮色小块即可命中 X。
+        roi = (int(w * 0.93), int(h * 0.01), w - 2, int(h * 0.13))
+        comps = self._bright_clusters_arr(arr, roi, thr=105)
+        cands = [
+            c for c in comps
+            if 12 <= c[0] <= 4000
+            and (c[3] - c[1]) <= w * 0.05 and (c[4] - c[2]) <= h * 0.05
+        ]
+        if not cands:
+            return None
+        # 注意：面板顶部 y≈0.03h 处有置顶「图钉」图标（亮块面积比 X 更大），
+        # 不能按面积选；真 X 在最右侧且位于面板标题栏（y≈0.087h），按最右侧命中。
+        c = max(cands, key=lambda c: c[5])  # 最右侧
+        return c[5], c[6]
+
+    def _detect_dm_close_x(self, shot: str) -> Optional[tuple[int, int]]:
+        """私信面板右上角的关闭按钮 X（面板标题栏最右侧的灰色亮色图标）。"""
+        try:
+            with Image.open(shot) as img:
+                arr = np.asarray(img.convert("RGB"))
+            pos = self._detect_dm_close_x_arr(arr)
+            if pos is not None:
+                logger.info("检测到私信面板关闭按钮: center=(%d,%d)", pos[0], pos[1])
+            return pos
+        except Exception as e:
+            logger.warning("私信关闭按钮检测失败: %s", e)
+            return None
+
+    def _detect_profile_back_arr(self, arr: np.ndarray) -> Optional[tuple[int, int]]:
+        h, w = arr.shape[:2]
+        roi = (int(w * 0.05), int(h * 0.012), int(w * 0.095), int(h * 0.055))
+        comps = self._bright_clusters_arr(arr, roi, thr=90)
+        cands = [
+            c for c in comps
+            if 12 <= c[0] <= 4000
+            and (c[3] - c[1]) <= w * 0.02 and (c[4] - c[2]) <= h * 0.04
+        ]
+        if not cands:
+            return None
+        c = min(cands, key=lambda c: c[5])  # 最左侧
+        return c[5], c[6]
+
+    def _detect_profile_back(self, shot: str) -> Optional[tuple[int, int]]:
+        """个人主页左上角的返回箭头 < 按钮。"""
+        try:
+            with Image.open(shot) as img:
+                arr = np.asarray(img.convert("RGB"))
+            pos = self._detect_profile_back_arr(arr)
+            if pos is not None:
+                logger.info("检测到个人主页返回箭头: center=(%d,%d)", pos[0], pos[1])
+            return pos
+        except Exception as e:
+            logger.warning("个人主页返回箭头检测失败: %s", e)
+            return None
+
+    def _detect_video_back_arr(self, arr: np.ndarray) -> Optional[tuple[int, int]]:
+        """作品视频页左上角返回按钮：在左上角区域内找最靠左上的亮色细线簇。
+
+        返回箭头是一根细线，采样后亮点很少，不能用大面积阈值过滤；
+        不假定按钮固定在某个坐标，避免不同页面布局变化时点偏。
+        """
+        h, w = arr.shape[:2]
+        roi = (int(w * 0.015), int(h * 0.02), int(w * 0.058), int(h * 0.11))
+        comps = self._bright_clusters_arr(arr, roi, thr=110)
+        cands = [
+            c for c in comps
+            if 4 <= c[0] <= 6000
+            and 4 <= (c[3] - c[1]) <= w * 0.04
+            and 4 <= (c[4] - c[2]) <= h * 0.08
+        ]
+        if not cands:
+            return None
+        c = min(cands, key=lambda c: c[5] + c[6])
+        return c[5], c[6]
+
+    def _detect_video_back(self, shot: str) -> Optional[tuple[int, int]]:
+        """作品视频页左上角返回主页按钮。"""
+        try:
+            with Image.open(shot) as img:
+                arr = np.asarray(img.convert("RGB"))
+            pos = self._detect_video_back_arr(arr)
+            if pos is not None:
+                logger.info("检测到视频页返回主页按钮: center=(%d,%d)", pos[0], pos[1])
+            return pos
+        except Exception as e:
+            logger.warning("视频页返回按钮检测失败: %s", e)
+            return None
+
+    def _detect_dm_input_send_arr(
+        self, arr: np.ndarray,
+    ) -> tuple[Optional[tuple[int, int]], Optional[tuple[int, int]]]:
+        """向量化检测私信面板底部灰色输入条与右侧红色发送按钮。"""
+        h, w = arr.shape[:2]
+        x0, x1 = int(w * 0.60), w
+        y0, y1 = int(h * 0.85), h
+        if y1 <= y0 or x1 <= x0:
+            return None, None
+        sub = arr[y0:y1, x0:x1].astype(np.int16)
+        r, g, b = sub[..., 0], sub[..., 1], sub[..., 2]
+        # 输入条灰色 RGB≈(70,71,80)，面板背景≈(37,38,49)
+        mask = (
+            (r >= 58) & (r <= 96) & (g >= 58) & (g <= 96) & (b >= 66) & (b <= 108)
+            & (np.abs(r - g) <= 8) & ((b - r) >= 4) & ((b - r) <= 20)
+        )
+        if not mask.any():
+            return None, None
+        from scipy import ndimage
+
+        # 只取连通域：主页/视频页底部可能有同色灰块干扰，全局 bbox 会被拉宽导致漏检
+        labels, num = ndimage.label(mask, structure=np.ones((3, 3), dtype=int))
+        if num == 0:
+            return None, None
+        counts = np.bincount(labels.ravel())
+        objs = ndimage.find_objects(labels)
+        best: Optional[tuple[int, int, int, int, int]] = None  # (n, min_x, min_y, max_x, max_y)
+        for lb in range(1, num + 1):
+            n = int(counts[lb])
+            ys, xs = objs[lb - 1]
+            min_x = x0 + xs.start
+            max_x = x0 + xs.stop - 1
+            min_y = y0 + ys.start
+            max_y = y0 + ys.stop - 1
+            bw, bh = max_x - min_x + 1, max_y - min_y + 1
+            if not (w * 0.12 <= bw <= w * 0.30 and h * 0.025 <= bh <= h * 0.08):
+                continue
+            if min_x < w * 0.70 or n < bw * bh * 0.45:
+                continue
+            if best is None or n > best[0]:
+                best = (n, min_x, min_y, max_x, max_y)
+        if best is None:
+            return None, None
+        _n, min_x, min_y, max_x, max_y = best
+        bw = max_x - min_x + 1
+        ix = min_x + int(bw * 0.22)
+        iy = (min_y + max_y) // 2
+        # 发送按钮：输入条内偏红圆形按钮（空输入时为暗红，输入后变亮红）
+        rs = arr[min_y:max_y + 1, min_x:max_x + 1].astype(np.int16)
+        rr, gg, bb = rs[..., 0], rs[..., 1], rs[..., 2]
+        red = (rr >= 95) & ((rr - gg) >= 20) & ((rr - bb) >= 8)
+        send: Optional[tuple[int, int]] = None
+        if red.any():
+            rys, rxs = np.nonzero(red)
+            sx_min = int(rxs.min()) + min_x
+            sx_max = int(rxs.max()) + min_x
+            sy_min = int(rys.min()) + min_y
+            sy_max = int(rys.max()) + min_y
+            if ((sx_max - sx_min + 1) >= w * 0.008
+                    and (sy_max - sy_min + 1) >= h * 0.008):
+                send = ((sx_min + sx_max) // 2, (sy_min + sy_max) // 2)
+        return (ix, iy), send
+
+    def _detect_dm_input_send(
+        self, shot: str,
+    ) -> tuple[Optional[tuple[int, int]], Optional[tuple[int, int]]]:
+        """检测私信面板底部的灰色输入条与右侧红色发送按钮（VLM 对 dm 面板坐标不稳定）。
+
+        返回 ((输入框点击点x, y), (发送按钮x, y) 或 None)；检测不到返回 (None, None)。
+        """
+        try:
+            with Image.open(shot) as img:
+                arr = np.asarray(img.convert("RGB"))
+            input_pt, send = self._detect_dm_input_send_arr(arr)
+            if input_pt is not None:
+                logger.info("检测到私信输入条: 输入点击点=(%d,%d), 发送按钮=%s",
+                            input_pt[0], input_pt[1], send)
+            return input_pt, send
+        except Exception as e:
+            logger.warning("私信输入条检测失败，回退 VLM: %s", e)
+            return None, None
+
+    def _detect_dm_inbox_arr(self, arr: np.ndarray) -> Optional[tuple[int, int]]:
+        """向量化检测「消息」会话列表面板：通过上方的灰色搜索条定位第一行会话点击点。"""
+        h, w = arr.shape[:2]
+        x0, x1 = int(w * 0.76), w
+        y0, y1 = int(h * 0.09), int(h * 0.28)
+        step = 2
+        if y1 <= y0 or x1 <= x0:
+            return None
+        sub = arr[y0:y1:step, x0:x1:step].astype(np.int16)
+        r, g, b = sub[..., 0], sub[..., 1], sub[..., 2]
+        # 搜索条灰色 RGB≈(70,71,80)，面板背景≈(37,38,49)
+        mask = (
+            (r >= 58) & (r <= 96) & (g >= 58) & (g <= 96) & (b >= 66) & (b <= 108)
+            & (np.abs(r - g) <= 8) & ((b - r) >= 4) & ((b - r) <= 20)
+        )
+        if not mask.any():
+            return None
+        from scipy import ndimage
+
+        labels, num = ndimage.label(mask, structure=np.ones((3, 3), dtype=int))
+        if num == 0:
+            return None
+        counts = np.bincount(labels.ravel())
+        objs = ndimage.find_objects(labels)
+        best: Optional[tuple[int, int, int, int, int]] = None  # (n, minx, miny, maxx, maxy)
+        for lb in range(1, num + 1):
+            n = int(counts[lb])
+            sl = objs[lb - 1]
+            ys, xs = sl
+            minx = x0 + xs.start * step
+            maxx = x0 + (xs.stop - 1) * step
+            miny = y0 + ys.start * step
+            maxy = y0 + (ys.stop - 1) * step
+            bw, bh = maxx - minx + 1, maxy - miny + 1
+            if n * step * step < bw * bh * 0.45:
+                continue
+            if not (w * 0.12 <= bw <= w * 0.28 and h * 0.02 <= bh <= h * 0.06):
+                continue
+            if best is None or n > best[0]:
+                best = (n, minx, miny, maxx, maxy)
+        if best is None:
+            return None
+        _n, minx, miny, maxx, maxy = best
+        # 第一行会话紧贴搜索条下方（实测：搜索条底边 + 0.050h 处为头像/标题所在行）
+        cx = (minx + maxx) // 2
+        cy = maxy + int(h * 0.050)
+        return cx, cy
+
+    def _detect_dm_inbox(self, shot: str) -> Optional[tuple[int, int]]:
+        """检测「消息」会话列表面板（新会话点私信后打开的是列表而非聊天窗口）。
+
+        通过右侧面板上方的灰色「搜索」条（取最大的灰块连通域）定位列表；
+        返回第一行会话（最新会话，即目标任务）的点击点。
+        """
+        try:
+            with Image.open(shot) as img:
+                arr = np.asarray(img.convert("RGB"))
+            pos = self._detect_dm_inbox_arr(arr)
+            if pos is not None:
+                logger.info("检测到消息列表面板: 第一行会话点击点=(%d,%d)", pos[0], pos[1])
+            return pos
+        except Exception as e:
+            logger.warning("消息列表面板检测失败: %s", e)
+            return None
+
+    # ----------------- 像素状态分类（快速路径，避免每轮调用 VLM） -----------------
+
+    @staticmethod
+    def _has_comments_tab(arr: np.ndarray) -> bool:
+        """评论区特征：右侧整体暗色面板 + 「评论」选中 tab 下方的细红线。
+
+        推荐页顶部有导航栏，红线约在 11% 高度；搜索详情页评论区顶到窗口顶部，
+        红线约在 5% 高度。因此在 2%~20% 高度范围内按「细长水平红线」匹配，
+        视频流/主页/私信界面无此红线。
+        """
+        h, w = arr.shape[:2]
+        panel = arr[int(h * 0.12):int(h * 0.90), int(w * 0.72):int(w * 0.94)]
+        if panel.size == 0:
+            return False
+        if float((panel.max(axis=2) < 62).mean()) < 0.80:
+            return False
+        # x 限制在「评论」tab 所在列，排除窗口右上角红色元素
+        x0, x1 = int(w * 0.71), int(w * 0.84)
+        y0, y1 = int(h * 0.02), int(h * 0.20)
+        roi = arr[y0:y1, x0:x1].astype(np.int16)
+        r, g, b = roi[..., 0], roi[..., 1], roi[..., 2]
+        red = (r >= 180) & ((r - g) >= 80) & ((r - b) >= 50)
+        cand = np.where(red.sum(axis=1) >= 15)[0]
+        if cand.size == 0:
+            return False
+        groups: list[tuple[int, int]] = []
+        start = prev = int(cand[0])
+        for v in cand[1:]:
+            v = int(v)
+            if v - prev > 2:
+                groups.append((start, prev))
+                start = v
+            prev = v
+        groups.append((start, prev))
+        for gs, ge in groups:
+            if ge - gs + 1 > 8:
+                continue
+            _ys, xs = np.nonzero(red[gs:ge + 1])
+            bw = int(xs.max() - xs.min() + 1)
+            if 10 <= bw <= int(w * 0.06):
+                return True
+        return False
+
+    @staticmethod
+    def _is_profile_back_pos(pos: Optional[tuple[int, int]], w: int, h: int) -> bool:
+        """个人主页左上角返回箭头位置（评论/视频界面同区域检测到的是更靠左上的抖音 logo）。"""
+        if not pos:
+            return False
+        x, y = pos
+        return w * 0.06 <= x <= w * 0.085 and h * 0.02 <= y <= h * 0.04
+
+    def _classify_pixel_state_arr(self, arr: np.ndarray) -> Optional[str]:
+        """按界面像素特征分类当前状态：comments / dm / dm_inbox / profile / None。
+
+        互斥判断顺序：先评论区（红线+暗面板），再私信面板（输入条/消息列表），
+        最后主页（右上角私信按钮或左上角返回箭头）。未命中返回 None 交回 VLM。
+        """
+        h, w = arr.shape[:2]
+        # 评论区优先：评论面板底部也有同款灰色输入条（留下你的精彩评论吧），
+        # 必须先靠「评论 tab 红线 + 暗面板」排除，再看私信面板。
+        if self._has_comments_tab(arr):
+            return S_COMMENTS
+        input_pt, _ = self._detect_dm_input_send_arr(arr)
+        if input_pt is not None:
+            return S_DM
+        if self._detect_dm_inbox_arr(arr) is not None:
+            return S_DM_INBOX
+        pdm = self._detect_profile_dm_button_arr(arr)
+        if pdm is not None and pdm[0] >= int(w * 0.85):
+            return S_PROFILE
+        if self._is_profile_back_pos(self._detect_profile_back_arr(arr), w, h):
+            return S_PROFILE
+        return None
+
+    def _looks_like_comments_panel(self, shot: str) -> bool:
+        """判断截图是否为评论区面板（评论 tab 红线或头像列），用于排除输入框误判。"""
+        try:
+            with Image.open(shot) as img:
+                arr = np.asarray(img.convert("RGB"))
+        except Exception:
+            return False
+        if self._has_comments_tab(arr):
+            return True
+        h, w = arr.shape[:2]
+        crop = arr[:, int(w * float(self.crop["comment_panel"][0])):]
+        return len(self._detect_comment_avatars_arr(crop)) >= 2
+
+    def _classify_pixel_state(self, shot: str) -> Optional[str]:
+        try:
+            with Image.open(shot) as img:
+                arr = np.asarray(img.convert("RGB"))
+        except Exception:
+            return None
+        return self._classify_pixel_state_arr(arr)
+
+    def _action_on_profile(self, shot: str, username: str) -> None:
+        """profile：发完私信后应返回；否则点右上角私信按钮"""
+        if self._after_send:
+            self._set_step("已发送，返回评论面板...")
+            back = self._detect_profile_back(shot)
+            if back:
+                bx, by = self.browser.douyin_screenshot_to_screen(*back)
+                self._click(bx, by, "点击主页返回箭头")
+            else:
+                self.action.press_key("esc", description="私信后返回")
+            self._after_send = False
+            self._dm_expected = False
+            self._pending_user = ""
+            self._verify_state({S_COMMENTS}, "after_click", "返回评论区")
+            self._reset_progress()
+            return
+
+        target = self._pending_user or username
+        if not target:
+            logger.info("主页无目标用户，返回评论面板")
+            self.action.press_key("esc", description="无目标返回")
+            self._wait("after_click")
+            self._note_no_progress()
+            return
+
+        # 私信前主页身份校验：任一已开启的硬性条件不满足，直接跳过且不点击私信
+        info: dict[str, Any] = {}
+        if self._profile_filter_enabled():
+            ok, reason, info = self._check_profile_identity(shot, target)
+            if not ok:
+                self._skip_by_profile_filter(target, reason)
+                return
+
+            # 第一个作品的发布日期校验：点开视频识别日期后返回主页再决定是否私信
+            if self._video_date_rule_enabled():
+                ok2, reason2, vinfo = self._check_first_video_date(
+                    shot, target, info.get("works_count")
+                )
+                if vinfo.get("aborted"):
+                    return
+                if not ok2:
+                    self._skip_by_profile_filter(target, reason2)
+                    return
+                if not vinfo.get("no_works") and not vinfo.get("no_video_found"):
+                    # 已返回主页，重新截图供后续定位私信按钮
+                    shot = self.browser.take_douyin_screenshot(
+                        filename="dy_profile_after_video.png", quiet=True
+                    )
+                    if not shot:
+                        self._note_no_progress()
+                        return
+
+        self._set_step(f"主页：给「{target}」发送私信...")
+        detected = self._detect_profile_dm_button(shot)
+        if detected:
+            sx, sy = detected
+        else:
+            # 只在右上角「关注/私信」按钮区找，排除顶部中间的全局搜索框；
+            # VLM 结果再按全图坐标校验一次，避免误点搜索框。
+            crop_ratio = (0.70, 0.10, 1.0, 0.28)
+            loc = self.vlm.find_douyin_element(
+                shot, "个人主页右上角「关注」旁边的灰色「私信」按钮，不是顶部中间的搜索框",
+                crop_ratio=crop_ratio,
+            )
+            if not loc.get("found") or not loc.get("center"):
+                logger.warning("未找到私信按钮")
+                self._note_no_progress()
+                return
+            sx, sy = int(loc["center"][0]), int(loc["center"][1])
+            try:
+                with Image.open(shot) as img:
+                    iw, ih = img.size
+                if not (sx >= iw * 0.85 and ih * 0.10 <= sy <= ih * 0.28):
+                    logger.warning("私信按钮定位落在按钮区外(%d,%d)，忽略，不点击搜索框", sx, sy)
+                    self._note_no_progress()
+                    return
+            except Exception:
+                pass
+        x, y = self.browser.douyin_screenshot_to_screen(sx, sy)
+        self._click(x, y, "点击私信按钮")
+        self._dm_expected = True
+        self._pending_user = target
+        self._from_inbox = False  # 从主页直接进入，会话天然属于当前用户
+        self._verify_state({S_DM, S_DM_INBOX}, "after_private_msg", "打开私信面板")
+
+    def _verify_dm_recipient(self, shot: str, target: str) -> tuple[bool, str]:
+        """发送前核对私信面板顶部昵称是否为目标用户。
+
+        点击头像/私信按钮后，像素分类只看布局是否变成 profile/dm，不看对象是谁。
+        点太快时可能停在上一用户主页、或私信面板残留旧会话，导致发错人却记在目标
+        用户名下。这里在真正输入前读一次面板顶部昵称做最后一道防线。
+
+        Returns (ok, actual)：识别失败/未读到昵称时放行（避免偶发 VLM 失败卡死）；
+        明确读到不同昵称时返回 (False, actual) 拦截发送。
+        """
+        if not target or self.dry_run:
+            return True, ""
+        try:
+            crop_path, _, _ = self._crop(shot, (0.70, 0.0, 1.0, 0.14))
+            result = self.vlm.detect_douyin_state(crop_path)
+        except Exception as e:
+            logger.warning("校验私信对象异常(%s)，放行", e)
+            return True, ""
+        if not isinstance(result, dict) or "error" in result:
+            logger.warning("校验私信对象识别失败，放行: %s", result)
+            return True, ""
+        actual = str(result.get("username", "") or "").strip()
+        if not actual:
+            logger.info("校验私信对象：未识别到昵称，放行")
+            return True, ""
+        # 面板显示纯数字抖音号时无法与评论昵称比对，放行（这类会话多为直接进 dm，
+        # 本就不需校验；inbox 路径点错时面板显示的是昵称，仍能被下面的比对拦住）
+        if actual.isdigit():
+            logger.info("校验私信对象：面板为抖音号「%s」，无法按昵称比对，放行", actual)
+            return True, actual
+        ok = douyin_usernames_match(actual, target)
+        if not ok:
+            logger.error("私信对象不匹配：面板为「%s」，目标为「%s」，放弃发送", actual, target)
+        return ok, actual
+
+    def _action_send_dm(self, shot: str, username: str) -> None:
+        """dm：在私信侧边栏输入并发送消息"""
+        target = self._pending_user or username or "未知用户"
+        panel_user = ""  # 校验读到的面板昵称（直接进 dm 时不校验，保持为空）
+        # 优先用点头像时生成的话术；中途接手（无点击上下文）时现生成一份
+        text = self._pending_message
+        if not text:
+            text, template_name = self._next_message(target, "", "")
+            self._pending_message = text
+            self._pending_template_name = template_name
+        self._set_step(f"私信面板：向「{target}」发送「{text}」...")
+
+        # 1. 定位输入框与发送按钮：优先像素检测，失败回退 VLM
+        input_pt, send_pt = self._detect_dm_input_send(shot)
+        if input_pt is None:
+            # 新会话：点「私信」后打开的是「消息」会话列表面板。该列表异步加载，
+            # 目标用户约 1s 后才刷新到第一行——必须等它出现再点，否则会误点上一次的
+            # 旧会话，造成「主页是 A、私信却是 B」的错位（提速后此竞态会暴露）。
+            inbox_pt = self._detect_dm_inbox(shot)
+            if inbox_pt is not None:
+                settle = float(self.wait.get("inbox_settle", 2.2))
+                if settle > 0:
+                    self._set_step(f"消息列表：等待「{target}」刷新到首位...")
+                    time.sleep(settle)
+                    # 重新截图拿刷新后的列表（目标此时应在第一行）
+                    fresh_shot = self.browser.take_douyin_screenshot(
+                        filename="dy_inbox_settled.png", quiet=True,
+                    )
+                    if fresh_shot:
+                        fresh_inbox = self._detect_dm_inbox(fresh_shot)
+                        if fresh_inbox is not None:
+                            inbox_pt = fresh_inbox
+                self._set_step(f"消息列表：打开与「{target}」的会话...")
+                ix, iy = self.browser.douyin_screenshot_to_screen(*inbox_pt)
+                self._click(ix, iy, "点击第一行会话")
+                self._from_inbox = True  # 这条路径可能点错会话，下一轮需校验昵称
+                self._verify_state({S_DM}, "after_click", "打开会话")
+                return
+            inp = self.vlm.find_douyin_element(
+                shot, "私信面板底部的发送消息输入框",
+                crop_ratio=tuple(self.crop["dm_panel"]),
+            )
+            if not inp.get("found") or not inp.get("center"):
+                logger.warning("未找到私信输入框")
+                self._note_no_progress()
+                return
+            input_pt = (int(inp["center"][0]), int(inp["center"][1]))
+        if send_pt is None:
+            send = self.vlm.find_douyin_element(
+                shot, "私信输入框右侧的发送按钮（向上箭头图标）",
+                crop_ratio=tuple(self.crop["dm_panel"]),
+            )
+            if send.get("found") and send.get("center"):
+                send_pt = (int(send["center"][0]), int(send["center"][1]))
+
+        # 1.5 发送前核对会话对象：仅当会话是从「消息列表」点进来时才需要。
+        # 从主页直接打开的 dm 天然属于当前主页用户，且面板显示抖音号（数字）——
+        # 与评论昵称无法匹配，若校验会误拦大量正确会话（表现为"已私聊但没发你好"）。
+        if self._from_inbox:
+            ok, panel_user = self._verify_dm_recipient(shot, target)
+            if not ok:
+                reason = f"会话对象不匹配(面板={panel_user})"
+                self._bump("mismatch_skipped")
+                self._bump("failed_skipped")
+                self._bump("total_skipped")
+                self._add_decision(target, "skipped", reason)
+                self._update_plan(target, "failed", reason)
+                self._update_click_event("failed", skip_reason=reason)
+                self._mark_processed(target)
+                self._from_inbox = False
+                self._after_send = True  # 借用返回流程：关面板→回主页→回评论区
+                self._pending_user = ""
+                self._reset_progress()
+                return
+        self._from_inbox = False
+
+        x, y = self.browser.douyin_screenshot_to_screen(*input_pt)
+        self._click(x, y, "点击私信输入框")
+        time.sleep(0.2)
+
+        # 2. 输入消息（中文走剪贴板粘贴）
+        if not self.action.type_chinese(text, description=f"输入私信-{text}"):
+            logger.warning("输入私信失败")
+            self._bump("failed_skipped")
+            self._bump("total_skipped")
+            self._add_decision(target, "skipped", "输入失败")
+            self._update_plan(target, "failed", "输入失败")
+            self._update_click_event("failed", skip_reason="输入失败")
+            self._after_send = True
+            return
+        time.sleep(0.2)
+
+        # 3. 点发送按钮（找不到则回车发送）
+        if send_pt:
+            ex, ey = self.browser.douyin_screenshot_to_screen(*send_pt)
+            self._click(ex, ey, "点击发送按钮")
+        else:
+            self.action.press_key("enter", description="回车发送私信")
+
+        # 4. 记录 + 去重集合 + 统计
+        # 记录名优先用面板读到的真实昵称（评论识别的变体不准），便于后续去重与核对
+        record_name = panel_user or target
+        self._record_message(record_name, text, panel_username=panel_user)
+        self._mark_processed(target)
+        if panel_user:
+            self._mark_processed(panel_user)
+        self._bump("total_applied")
+        self._add_decision(target, "applied", message=text)
+        self._update_plan(target, "applied", message=text)
+        self._pending_user = target
+        self._after_send = True
+        self._wait("after_send")
+        self._reset_progress()
+
+    def _action_close_dm(self, shot: str) -> None:
+        """已发送：点击私信面板右上角 X 关闭面板，回到个人主页"""
+        self._set_step("已发送，关闭私信面板...")
+        self._dm_expected = False
+        pos = self._detect_dm_close_x(shot)
+        if pos is None:
+            # 不盲点固定比例：交给 VLM 在右上角识别关闭按钮
+            loc = self.vlm.find_douyin_element(
+                shot,
+                "私信面板右上角的关闭 X 按钮（不是头像、不是搜索图标）",
+                crop_ratio=(0.90, 0.0, 1.0, 0.15),
+            )
+            if loc.get("found") and loc.get("center"):
+                sx, sy = int(loc["center"][0]), int(loc["center"][1])
+                try:
+                    with Image.open(shot) as img:
+                        w, h = img.size
+                    if sx >= w * 0.90 and sy <= h * 0.15:
+                        pos = (sx, sy)
+                except Exception:
+                    pass
+        if pos:
+            cx, cy = self.browser.douyin_screenshot_to_screen(*pos)
+            self._click(cx, cy, "关闭私信面板")
+        else:
+            self.action.press_key("esc", description="关闭私信面板")
+        self._verify_state({S_PROFILE}, "after_click", "关闭私信面板")
+        self._reset_progress()
+
+    # ----------------- dry_run 模拟状态机 -----------------
+
+    def _run_dry_iteration(self, iteration: int) -> None:
+        """dry_run：模拟状态机推进（无真实点击时界面状态不变），走相同决策代码路径"""
+        phases = [
+            ("视频界面：打开评论区", lambda: self.action.click(100, 100, description="DRY-打开评论区")),
+            ("评论面板：识别评论用户", lambda: None),
+            ("点击用户头像进入主页", lambda: self.action.click(110, 110, description="DRY-点头像")),
+            ("主页：点击私信按钮", lambda: self.action.click(120, 120, description="DRY-点私信")),
+            ("私信面板：输入并发送", self._dry_send),
+        ]
+        idx = self._dry_phase % len(phases)
+        step, fn = phases[idx]
+        self._set_step(f"[模拟] {step}")
+        fn()
+        self._dry_phase += 1
+
+        if idx == 1:
+            # 模拟识别出一批评论用户（排除已处理）
+            names = [f"测试用户{n}" for n in range(1, 6)]
+            fresh = [n for n in names if not self._is_processed(n)]
+            self._bump("total_scanned", 5)
+            self._set_plan(fresh[:10])
+            if fresh:
+                self._pending_user = fresh[0]
+        if idx == 2:
+            self._bump("clicked_count")
+        if idx == 4:
+            self.action.wait(0.2, description="DRY-发送后等待")
+
+    def _dry_send(self) -> None:
+        target = self._pending_user or f"测试用户{self._dry_user_idx + 1}"
+        text, _ = self._next_message(target, "", "")
+        self.action.click(130, 130, description="DRY-点输入框")
+        self.action.type_chinese(text, description=f"DRY-输入私信-{text}")
+        self.action.click(140, 140, description="DRY-点发送")
+        # dry_run 不写数据库，仅更新内存统计
+        self._mark_processed(target)
+        self._bump("total_applied")
+        self._add_decision(target, "applied", message=text)
+        self._update_plan(target, "applied", message=text)
+        self._dry_user_idx += 1
+        self._pending_user = ""
+        self._reset_progress()
+
+    # ----------------- 工具 -----------------
+
+    def _click(self, x: int, y: int, desc: str) -> None:
+        if not self.dry_run:
+            self.browser.bring_douyin_to_front(throttle=self.front_throttle)
+        j = self.click_jitter
+        cx = x + (random.randint(-j, j) if j > 0 else 0)
+        cy = y + (random.randint(-j, j) if j > 0 else 0)
+        self.action.click(cx, cy, description=desc, pre_delay=self.click_delay)
+
+    def _wait(self, key: str) -> None:
+        seconds = float(self.wait.get(key, 1.0))
+        if not self.dry_run:
+            time.sleep(seconds)
+        else:
+            self.action.wait(min(0.3, seconds), description=f"等待-{key}")
+
+    def _wait_for(self, expected: set[str], timeout_key: str, label: str) -> bool:
+        """点击后轮询截图，直到像素分类命中 expected 之一（或超时）。
+
+        timeout_key 对应 self.wait 的时长（作为最长等待时间）。界面一切换完成就继续，
+        比固定 sleep 更快；测试中 wait 全为 0 或干跑模式直接返回，不截图。
+        """
+        timeout = float(self.wait.get(timeout_key, 0.0))
+        if self.dry_run or timeout <= 0:
+            return False
+        start = time.monotonic()
+        deadline = start + timeout
+        while True:
+            shot = self.browser.take_douyin_screenshot(filename="dy_wait.png", quiet=True)
+            if not shot:
+                return False
+            st: Optional[str] = None
+            try:
+                with Image.open(shot) as img:
+                    arr = np.asarray(img.convert("RGB"))
+                st = self._classify_pixel_state_arr(arr)
+                # 主页进入后仍可能处于骨架屏/加载中（私信按钮尚未渲染）：等到按钮出现再继续
+                if (st == S_PROFILE and not self._after_send
+                        and self._detect_profile_dm_button_arr(arr) is None):
+                    st = None
+            except Exception:
+                st = None
+            if st in expected:
+                logger.info("界面切换完成: %s（%s，%.2fs）", st, label, time.monotonic() - start)
+                return True
+            if time.monotonic() >= deadline:
+                logger.warning("等待界面切换到 %s 超时(%.1fs, %s)", sorted(expected), timeout, label)
+                return False
+            time.sleep(0.04)
+
+    def _crop(self, screenshot: str, ratio: tuple[float, float, float, float]) -> tuple[str, int, int]:
+        """裁剪截图区域，返回 (裁剪图路径, x偏移, y偏移)"""
+        from PIL import Image
+
+        img = Image.open(screenshot)
+        w, h = img.size
+        box = (
+            int(w * ratio[0]), int(h * ratio[1]),
+            int(w * ratio[2]), int(h * ratio[3]),
+        )
+        cropped = img.crop(box)
+        path = str(screenshot).replace(".png", "_region.png")
+        cropped.save(path)
+        return path, box[0], box[1]
+
+    def _switch_to_next_video(self) -> None:
+        """comments：本视频达到上限后，关闭评论 → 下滑视频流 → 重新打开评论。"""
+        self._set_step(
+            f"本视频已处理 {self._video_processed_count} 个用户，切换下一个视频..."
+        )
+
+        # 1. 关闭评论面板，回到视频流
+        self.action.press_key("esc", description="关闭评论区准备切换视频")
+        self._wait("after_click")
+
+        # 2. 在视频流区域下滑到下一条视频
+        if not self.dry_run:
+            self.browser.bring_douyin_to_front(throttle=self.front_throttle)
+        rect = self.browser.get_douyin_window_rect()
+        if rect:
+            cx = rect[0] + int((rect[2] - rect[0]) * 0.45)
+            cy = rect[1] + int((rect[3] - rect[1]) * 0.50)
+            self.action.move_to(cx, cy, description="移到视频流准备切换")
+        else:
+            logger.warning("未取到抖音窗口位置，按当前鼠标位置滚动切视频")
+        self.action.scroll_down(
+            clicks=self.next_video_scroll_clicks,
+            description="切换下一个视频",
+        )
+        self._wait("after_next_video")
+
+        # 3. 重置本视频计数与评论缓存，再打开新视频的评论区
+        self._video_index += 1
+        self._video_processed_count = 0
+        self._comments_cache = None
+        self._pending_user = ""
+        self._clear_pending_context()
+        self._after_send = False
+        self._dm_expected = False
+        self._feed_back_to_profile = False
+        self._from_inbox = False
+        with self._lock:
+            self._stats["video_index"] = self._video_index
+            self._stats["videos_switched"] = int(self._stats.get("videos_switched", 0)) + 1
+            self._stats["current_video_processed"] = 0
+            self._plan = []
+
+        fresh_shot = self.browser.take_douyin_screenshot(
+            filename="dy_next_video.png", quiet=True,
+        )
+        if fresh_shot:
+            self._action_open_comments(fresh_shot)
+        else:
+            self._note_no_progress()
+        self._reset_progress()
+
+    def _scroll_comments(self) -> None:
+        rect = self.browser.get_douyin_window_rect()
+        if rect:
+            cx = rect[2] - int((rect[2] - rect[0]) * 0.15)
+            cy = rect[1] + int((rect[3] - rect[1]) * 0.5)
+            self.action.move_to(cx, cy, description="移到评论面板准备滚动")
+        else:
+            logger.warning("未取到抖音窗口位置，按当前鼠标位置滚动评论区")
+        self.action.scroll_down(clicks=self.scroll_clicks, description="评论面板滚动加载")
+        self._comments_cache = None  # 滚动后评论列变化，缓存失效
+        self._wait("after_click")
+
+    def _note_no_progress(self) -> None:
+        self._no_progress += 1
+        if self._no_progress >= 15:
+            logger.warning("连续 %d 步无进展，判定流程卡住，停止", self._no_progress)
+            with self._lock:
+                self._stop_requested = True
+                self._error = "连续多步无进展（可能未打开评论区/界面状态异常），任务停止"
+
+    def _is_processed(self, name: str) -> bool:
+        """已处理用户判断（模糊匹配，容忍同一用户的昵称变体）"""
+        return any(douyin_usernames_match(name, p) for p in self._processed_users)
+
+    def _mark_processed(self, name: str) -> None:
+        norm = normalize_douyin_username(name)
+        if norm:
+            self._processed_users.add(norm)
+            with self._lock:
+                self._stats["unique_users"] = len(self._processed_users)
+
+    def _reset_progress(self) -> None:
+        self._no_progress = 0
+
+
+# ----------------- 工厂 / 活跃 Worker -----------------
+
+_active_worker: Optional[DouyinWorker] = None
+_worker_lock = threading.Lock()
+
+
+def create_douyin_worker(
+        dry_run: bool = False,
+        max_iterations: Optional[int] = None,
+        message: Optional[str] = None,
+        search_keyword: Optional[str] = None,
+        account: str = "",
+    ) -> DouyinWorker:
+    """创建抖音 Worker（使用默认依赖，每次重建以加载最新配置）"""
+    from app.core.browser import get_default_browser, reset_default_browser
+    from app.core.vlm import get_default_engine, reset_default_engine
+
+    reset_default_engine()
+    reset_default_browser()
+
+    return DouyinWorker(
+        vlm=get_default_engine(),
+        browser=get_default_browser(),
+        dry_run=dry_run,
+        max_iterations=max_iterations,
+        message=message,
+        search_keyword=search_keyword,
+        account=account,
+    )
+
+
+def get_active_douyin_worker() -> Optional[DouyinWorker]:
+    with _worker_lock:
+        return _active_worker
+
+
+def set_active_douyin_worker(worker: Optional[DouyinWorker]) -> None:
+    global _active_worker
+    with _worker_lock:
+        _active_worker = worker
+
+
+def reset_active_douyin_worker() -> None:
+    global _active_worker
+    with _worker_lock:
+        _active_worker = None

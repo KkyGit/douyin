@@ -1,8 +1,8 @@
-# BossAuto — Boss直聘自动投递桌面助手
+# Douyin Comment DM — 抖音评论私信自动化
 
-基于 **VLM 视觉识别 + 坐标自动化** 的 Boss直聘职位自动投递工具。Python FastAPI 后端 + Vue3 桌面前端（PyWebView 独立窗口），本地识别本地决策，简历数据不出本机。
+基于 **VLM 视觉识别 + 像素状态分类 + 坐标自动化** 的抖音电脑版评论私信工具：在视频流打开评论区，识别评论用户头像与昵称，逐个进入主页并发送私信，同时把每次点击与发送结果落到本地 SQLite，便于统计和复盘。
 
-当前版本：**v3.3.26**（见 [docs/changelog.md](docs/changelog.md)）
+当前版本：**v3.3.26**（见 `backend/config/default.yaml`）
 
 ---
 
@@ -10,122 +10,184 @@
 
 | 模块 | 说明 |
 |------|------|
-| 职位识别 | VLM（qwen3-vl:4b 本地 Ollama）识别职位列表：公司/职位/薪资/城市/猎头标记/卡片坐标 |
-| 智能评分 | 大方向关键词必选过滤 → 正/负向关键词加权评分 → 阈值投递，exclude 模式一票否决 |
-| 投递过滤 | 黑名单公司、N 天内去重、最低薪资、猎头/代招开关、期望地区（省→市→区级联，最多 3 个） |
-| 自动投递 | 三步基本法：点击卡片 → 点击「立即沟通」→ 点击「留在此页」，全程坐标缓存盲点 |
-| 容错兜底 | 地址栏 URL 实时监听（非 jobs 页立即恢复）、点击后 chat 页检测、点击落点校验、像素级卡片网格自愈 |
-| 悬浮窗 | 识别完成即列出本轮拟投名单，投递状态实时刷新（待投/投递中/已投/跳过/失败） |
-| 数据统计 | SQLite 投递历史、每日统计、投递报告导出 |
-| 埋点日志 | `action_trace.log` 记录每次鼠标点击的 target/actual/delta 与坐标计算链路，专查坐标 bug |
+| 评论识别 | VLM 识别评论用户昵称与头像归一化坐标，再与像素检测到的真实头像列配对，避免昵称与头像错位 |
+| 状态机流程 | `feed → comments → profile → dm/dm_inbox → sent → close → comments`，每一步先判定界面状态再动作 |
+| 发送校验 | 从消息列表进入会话时核对面板昵称；模糊匹配容忍 OCR 噪音，避免给错人发私信 |
+| 异步会话等待 | 新会话列表加载时固定等待目标用户刷新到首位，避免误点旧会话 |
+| 去重与限速 | 数据库 + 内存双重去重，支持每日上限、去重天数、滚动幅度、点击抖动与等待参数配置 |
+| 事件记录 | 每次头像点击、跳过、失败、发送都落库，并关联发送内容与面板昵称 |
+| 统计报表 | 今日点击数、发送数、去重用户数、跳过原因分布与多日趋势 |
+| 悬浮窗 | 运行时只保留终端进度浮窗，实时显示当前步骤与本轮用户处理状态 |
 
 ## 技术栈
 
-**后端**：Python 3.10+ / FastAPI 0.115 / uvicorn / PyAutoGUI + win32 API / OpenCV / Pillow / SQLite
-**前端**：Vue 3.5 / TypeScript / Element Plus 2.9 / Pinia / Vue Router / Chart.js / Vite 5
-**模型**：Ollama 本地 `qwen3-vl:4b`（VLM 识别 + OCR 同模型，可切换 remote API）
-**打包**：PyInstaller（EXE）+ Inno Setup（安装包）
+- **后端**：Python 3.10+ / FastAPI / uvicorn / PyAutoGUI / Pillow / NumPy / SciPy / SQLite
+- **前端**：Vue 3 / TypeScript / Element Plus / Pinia / Vue Router / Chart.js / Vite
+- **识别**：VLM（Ollama 本地或远程 API）负责昵称/按钮识别，像素分类负责快速状态判断
+- **平台**：macOS / Windows 窗口枚举、前置与截图
 
 ## 环境要求
 
-- Windows 10/11（多显示器已适配，DPI 感知）
 - Python 3.10+，Node.js 18+
-- [Ollama](https://ollama.com/) + `qwen3-vl:4b` 模型（或配置远程 VLM API）
-- Edge 浏览器（已登录 Boss直聘）
+- 抖音电脑版已登录，并停在视频流界面
+- 已配置 VLM（Ollama 本地模型或远程 API）；抖音流程依赖 VLM 识别昵称与界面元素
 
-## 快速开始（开发）
+## 快速开始
 
-```powershell
-# 1. 后端（端口 8088，被占用自动回落 8089）
-cd backend
-pip install -r requirements.txt
-python run.py
+```bash
+# 1. 启动后端（端口 8088）
+./start_server.sh start
 
-# 2. 前端（端口 5173）
+# 2. 启动前端开发服务
 cd frontend
 npm install
 npm run dev
 ```
 
-生产环境直接运行安装包产物 `BossAuto.exe`（PyWebView 独立窗口，无控制台黑框）。
+浏览器打开 `http://localhost:5173`。服务管理：
+
+```bash
+./start_server.sh status
+./start_server.sh stop
+```
+
+`start_server.sh` 会依次从环境变量 `DEEPSEEK_API_KEY`、项目根目录 `.env.local`、交互式输入读取密钥，不会把密钥写入源码。
+
+## 核心配置
+
+配置文件：`backend/config/default.yaml`
+
+```yaml
+douyin:
+  message: 你好
+  daily_limit: 150
+  dedup_days: 30
+  max_iterations: 100
+  click_jitter: 3
+  click_delay: 0.06
+  front_throttle: 1.2
+  scroll_clicks: 7
+  users_per_video: 5            # 每个视频最多点击处理多少个头像；0 = 不自动切换
+  next_video_scroll_clicks: 1   # 视频流下滑多少个滚轮步数算切到下一条视频
+  cycle_enabled: true           # 「点头像 → 返回评论区点下一个」周期节奏开关
+  cycle_min_seconds: 30         # 随机周期最短秒数
+  cycle_max_seconds: 40         # 随机周期最长秒数
+  intent_keywords: []           # 命中任一/全部才私信；空=不过滤
+  exclude_intent_keywords: []   # 命中任一直接跳过
+  intent_match_mode: any        # any | all
+  templates:
+    - name: 默认
+      text: "你好，看到你的评论，方便聊聊吗？"
+  template_strategy: round_robin  # round_robin | random
+  wait:
+    after_click: 1.5
+    after_open_comments: 2.0
+    after_avatar: 2.5
+    after_private_msg: 2.5
+    after_send: 0.7
+    between_users: 0.2
+    after_next_video: 1.0
+    inbox_settle: 2.2
+```
+
+`inbox_settle` 是消息列表异步加载等待时间。目标用户刷新到首位前不要点击第一行，否则会误点旧会话。
+
+每个视频处理到 `users_per_video` 个头像后，会自动关闭评论区、在视频流下滑到下一条视频、重新打开评论区继续；全局去重仍跨视频生效，不会把已私信用户再处理一遍。
+
+节奏控制：开启 `cycle_enabled` 后，点击头像时随机取 `cycle_min_seconds`~`cycle_max_seconds` 的目标时长并计时，回到评论区确认要点下一个头像时只补齐 `目标 - 已耗时`，期间动作本身变慢不会叠加等待；关闭开关即完全不控节奏，秒数误填 0 也会兜底为 1 秒。
+
+截流筛选与话术：
+
+- `intent_keywords` 用于从评论正文中筛高意向用户；为空时不过滤。
+- `exclude_intent_keywords` 命中任一关键词直接跳过。
+- `templates` 支持变量 `{username}`、`{comment}`、`{video}`，其中 `{video}` 渲染为当前视频序号。
+- 私信文案统一在话术模板里配置；`douyin.message` 仅作后端兜底（模板为空或显式传 `message` 时生效），前端不再单独展示，避免与模板重复。
+
+主页身份筛选（排除同行），在前端「运行配置 → 主页身份筛选（排除同行）」或 `douyin.profile_filter` 中配置：
+
+- 作品数、关注数、粉丝数、获赞数、抖音号位数各有一项独立开关与可配置阈值，默认全部关闭。
+- 任一开关打开后，进入用户主页时会额外识别一次顶部资料区；已开启的条件要求**严格大于**阈值（默认 `> 20 / 200 / 100 / 100 / 9`）。
+- 任一已开启条件不满足或主页身份识别失败，即跳过私信，记录跳过原因并计入 `profile_filter_skipped`；不点击私信按钮、不发送任何消息。
+- `video_date_enabled` 打开后，还会在主页点开第一个作品并识别发布日期，要求发布日期**严格晚于** `video_date_min`（默认 `2026-01-01`），看完后返回主页再决定是否点私信；主页无作品、未找到作品封面或日期无法识别时放行，避免误杀真实客户。
+
+## 统计口径
+
+- `clicked_count`：真实点击评论头像的次数
+- `sent_count`：成功发送私信的次数
+- `unique_users`：当日成功私信的去重用户数（昵称模糊匹配）
+- `duplicate_skipped`：已私信过而跳过的用户数
+- `mismatch_skipped`：会话对象不匹配而放弃发送的次数
+- `failed_skipped`：输入或发送失败次数
+- `intent_skipped`：评论未命中意向关键词而跳过的次数
+- `profile_filter_skipped`：主页身份信息不符合硬性条件而跳过的次数
+- `recovered_count`：误点或异常页面自动纠正的次数
+- `replied_count`：已标记回复的用户数
+
+## 账号维度隔离（为矩阵预留）
+
+启动任务前必须填写「账号标识」（如 `account_a`），该标识会写入 `douyin_click_events.account` 与 `douyin_messages.account`（老库自动迁移补列）：
+
+- 去重按账号隔离：`is_douyin_user_messaged_recently(username, days, account=...)` 只查该账号 `N` 天内的发送记录，昵称模糊匹配保持不变。因此 A 账号私信过的用户，B 账号仍可正常触达。
+- 今日上限按账号隔离：`daily_limit` 只统计当前账号的 `sent` 记录，不会多账号共享额度。
+- 历史记录 `/api/stats/events` 返回 `account` 字段，并支持 `account` 过滤，便于后续按账号查看与汇总。
+- 历史旧数据没有账号值，不会命中任何具名账号的去重查询。
+
+## 兜底与边界处理
+
+页面-动作契约（`PAGE_ACTION_CONTRACT`）明确每个界面只允许执行对应动作，越界先纠正再继续：
+
+- `feed`：只点右侧评论图标；发布日期页返回失败时下一轮只允许返回主页，不点评论按钮。
+- `comments`：只点头像或滚动，绝不点私信/发送；未点过主页私信按钮前，底部评论输入框不得触发私信分支。
+- `profile`：发完私信后只返回评论区；未发时只点右上角「私信」按钮，并校验坐标落在按钮区，避免误点顶部搜索框。
+- `dm` / `dm_inbox`：只有点过主页私信按钮（或有明确目标用户上下文）才允许点会话与发消息；发送前从会话列表进入的路径还会核对面板昵称。
+- `other`：未知界面只允许按 Esc / 统一纠正回退，不做业务点击。
+
+异常兜底：
+
+- 截图失败会重新前置窗口重试 3 次；连续 3 轮失败则明确报错停止，避免静默空转。
+- 关键动作后校验是否进入预期页面，未切换成功则触发 `_recover_to_safe_state()`：关闭误开的私信面板或返回评论区，同时清空 `_dm_expected`、`_after_send`、`_pending_user`、评论识别缓存，并把悬空的点击事件标记为失败。
+- 返回按钮、关闭 X、评论图标等一律先按区域实时检测，失败回退 VLM 识别；**识别不到就不盲点任何固定比例坐标**，改为按 Esc 或等待下一轮重新识别，避免不同页面布局差异导致点错。
+- 连续 15 步无进展或登录/验证码界面会出现明确告警，需要人工介入而非绕过。
+- `converted_count`：已标记转化的用户数
+- `total_skipped`：跳过总数
+
+历史明细同时记录来源视频序号、点击昵称、头像截图坐标、评论正文、命中意向词、话术模板、发送内容、回复/转化状态与跳过原因。转化状态可在历史页手动标记。
 
 ## 目录结构
 
 ```
-boss_auto/
+auto_click/
 ├── backend/
 │   ├── app/
-│   │   ├── api/            # FastAPI 路由（task/config/calibrate/stats/preflight）
-│   │   ├── core/           # 核心：worker(投递主流程) action(鼠标) browser(窗口截图)
-│   │   │                   #       vlm/ocr(识别) filter(过滤) scorer(评分)
-│   │   ├── models/          # SQLite database
-│   │   ├── services/        # 配置服务（default.yaml / blacklist / model_config）
-│   │   └── utils/           # paths / logger（含 action_trace 埋点）
-│   ├── config/              # 运行配置（打包后首次复制到 %APPDATA%\BossAuto\config）
-│   ├── tests/               # 单元/集成测试（无 GUI 依赖）
-│   └── run.py / start.py    # 开发入口 / 打包入口
+│   │   ├── api/            # FastAPI 路由：config / model / stats / task / window
+│   │   ├── core/           # 抖音状态机、窗口截图、VLM/OCR、动作执行
+│   │   ├── models/         # SQLite 数据模型与事件记录
+│   │   ├── services/       # 配置服务
+│   │   └── utils/          # 路径、日志
+│   ├── config/             # 运行配置
+│   └── tests/              # 无 GUI 依赖的单元测试
 ├── frontend/
 │   └── src/
-│       ├── views/           # Dashboard / Monitor / Config / History / Report / Settings
-│       ├── components/      # 悬浮窗进度 / 关键词编辑 / 模型配置 / 引导
-│       ├── stores/          # Pinia（config / task / model）
-│       └── api/             # axios 直连后端（CORS 模式，非 proxy）
-├── build/                   # boss_auto.spec / installer/boss_auto.iss / verify_pkg.py
-├── docs/                    # basic_flow.md（基本法）/ changelog.md（改动档案）
-└── .trae/skills/            # 见下「开发规范」
+│       ├── views/          # 控制台 / 监控 / 运行配置 / 历史 / 报表 / 设置
+│       ├── components/     # 悬浮终端 / 模型配置 / 结果弹窗
+│       ├── stores/         # Pinia 状态
+│       └── api/            # 后端接口封装
+├── start_server.sh         # 后端服务启动/停止/状态脚本
+└── docs/api.md             # API 说明
 ```
 
-**运行时数据**：数据库/配置/日志/报告统一写入 `%APPDATA%\BossAuto\`，安装到系统保护目录也不受权限影响。
+运行时数据写入用户数据目录。数据库沿用历史文件名以保留既有私信记录，前端不再展示任何历史平台概念。
 
-## 核心配置（backend/config/default.yaml）
+## 验证
 
-```yaml
-scoring:                 # 评分：base_score 50 分起步，threshold 40 分投递
-  required_keywords: [...]   # 大方向必选（命中任一才进入评分）
-  positive_keywords: [...]  # 加分项（NLP +10 / 大模型 +9 / RAG +8 ...）
-  negative_keywords: [...]  # 减分项与 exclude 一票否决
-delivery:
-  daily_limit: 100       # 每日投递上限（Boss 平台限制 150）
-  dedup_days: 3          # N 天内已投递的公司跳过
-  salary_min: 0           # 最低薪资(K)，0 = 不限
-  include_headhunter: true    # 猎头职位开关
-  include_agent: true         # 代招职位开关
-  preferred_locations: []     # 期望地区 [[省,市] 或 [省,市,区]]，空 = 不限
-```
+```bash
+# 后端
+cd backend && python -m pytest tests -q
 
-模型端点配置：`backend/config/model_config.yaml`（VLM/OCR 支持 ollama / remote / local / disabled 四模式）。
-
-## 开发规范（重要）
-
-本项目用 **skills + docs 固化设计决策**，改动前必读：
-
-| 资产 | 何时读 |
-|------|--------|
-| [.trae/skills/boss-auto-design-philosophy](.trae/skills/boss-auto-design-philosophy/SKILL.md) | 改投递流程 / 加任何验证判断逻辑之前 |
-| [docs/basic_flow.md](docs/basic_flow.md) | 动三步投递基本法、坐标逻辑之前 |
-| [.trae/skills/changelog-first](.trae/skills/changelog-first/SKILL.md) + [docs/changelog.md](docs/changelog.md) | 改任何代码之前（查历史坑）；改完之后（立即归档） |
-| [.trae/skills/boss-auto-packaging](.trae/skills/boss-auto-packaging/SKILL.md) | 打包发布时 |
-| [.trae/skills/frontend-doc-first](.trae/skills/frontend-doc-first/SKILL.md) | 写前端 UI 之前（先查 Element Plus 官方文档） |
-
-**设计哲学一句话**：坐标 = 免判断（缓存坐标闭眼点）；兜底 = 地址栏监听 + 点击后检测（事前能不判断就不判断）；功能加越多 bug 越多。
-
-## 测试
-
-```powershell
-cd backend/tests
-python -m pytest . -v        # 全量（卡片网格 / Y匹配 / 按钮盲点 / 点击守卫 / 埋点 / plan ...）
-```
-
-测试全部无 GUI 依赖（mock 截图与鼠标），打包前必须全过。
-
-## 打包发布
-
-```powershell
-# 完整流程见 .trae/skills/boss-auto-packaging/SKILL.md（含改动检测与产物验证）
-# 产物：build/installer/BossAuto_Setup_<ver>.exe（安装包，自带进程自动结束）
-#       dist/BossAuto/BossAuto.exe（便携版）
+# 前端
+cd frontend && npm run build
 ```
 
 ## 免责声明
 
-本工具仅用于个人求职效率提升，模拟人工操作频率受限速（批间隔 30~60 分钟），请合理使用，对账号风控后果自负。
+本工具仅用于个人学习与效率实验。请遵守平台规则，合理控制运行频率，对账号风控后果自行负责。

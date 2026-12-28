@@ -5,21 +5,41 @@ defineProps<{
   decisions: Decision[]
 }>()
 
-function formatScore(score?: number | null): string {
-  if (score === null || score === undefined) return '-'
-  return String(score)
-}
-
-function formatReasons(d: Decision): string {
+function formatReason(d: Decision): string {
   const parts: string[] = []
-  if (d.reasons && d.reasons.length > 0) parts.push(...d.reasons)
+  if (d.reason) parts.push(d.reason)
   if (d.skip_reason) parts.push(d.skip_reason)
-  if (d.matched) parts.push(d.matched)
+  if (d.reasons && d.reasons.length > 0) parts.push(...d.reasons)
   return parts.length > 0 ? parts.join('，') : '-'
 }
 
+function decisionStatus(d: Decision): string {
+  return d.status || d.action || ''
+}
+
+function actionLabel(action: string): string {
+  const map: Record<string, string> = {
+    clicked: '已点头像',
+    sent: '已发私信',
+    skipped: '已跳过',
+    failed: '失败',
+    applied: '已发私信',
+  }
+  return map[action] ?? action ?? '-'
+}
+
+function actionType(action: string): 'success' | 'info' | 'danger' | 'warning' {
+  if (action === 'sent' || action === 'applied') return 'success'
+  if (action === 'failed') return 'danger'
+  if (action === 'clicked') return 'warning'
+  return 'info'
+}
+
 function rowClassName({ row }: { row: Decision }): string {
-  return row.action === 'applied' ? 'log-row-applied' : 'log-row-skipped'
+  const status = decisionStatus(row)
+  return status === 'sent' || status === 'applied'
+    ? 'log-row-sent'
+    : 'log-row-other'
 }
 </script>
 
@@ -32,24 +52,16 @@ function rowClassName({ row }: { row: Decision }): string {
       size="small"
       border
     >
-      <el-table-column prop="iteration" label="轮次" width="80" align="center" />
-      <el-table-column prop="idx" label="序号" width="70" align="center" />
-      <el-table-column prop="company" label="公司" min-width="140" show-overflow-tooltip />
-      <el-table-column prop="title" label="职位" min-width="160" show-overflow-tooltip />
-      <el-table-column label="评分" width="80" align="center">
+      <el-table-column prop="username" label="评论昵称" min-width="140" show-overflow-tooltip />
+      <el-table-column prop="message" label="私信内容" min-width="180" show-overflow-tooltip />
+      <el-table-column label="动作" width="110" align="center">
         <template #default="{ row }">
-          {{ formatScore(row.score) }}
+          <el-tag :type="actionType(decisionStatus(row))" size="small">{{ actionLabel(decisionStatus(row)) }}</el-tag>
         </template>
       </el-table-column>
-      <el-table-column label="操作" width="100" align="center">
+      <el-table-column label="原因" min-width="220" show-overflow-tooltip>
         <template #default="{ row }">
-          <el-tag v-if="row.action === 'applied'" type="success" size="small">已投递</el-tag>
-          <el-tag v-else type="info" size="small">已跳过</el-tag>
-        </template>
-      </el-table-column>
-      <el-table-column label="原因" min-width="200" show-overflow-tooltip>
-        <template #default="{ row }">
-          {{ formatReasons(row) }}
+          {{ formatReason(row) }}
         </template>
       </el-table-column>
       <template #empty>
@@ -64,11 +76,11 @@ function rowClassName({ row }: { row: Decision }): string {
   width: 100%;
 }
 
-:deep(.log-row-applied td) {
+:deep(.log-row-sent td) {
   background-color: rgba(103, 194, 58, 0.05);
 }
 
-:deep(.log-row-skipped td) {
+:deep(.log-row-other td) {
   background-color: rgba(144, 147, 153, 0.08);
 }
 </style>

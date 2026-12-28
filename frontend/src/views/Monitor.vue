@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { VideoPlay, VideoPause, Refresh } from '@element-plus/icons-vue'
+import { useAccountStore } from '@/stores/account'
 import { useTaskStore } from '@/stores/task'
 import { useConfigStore } from '@/stores/config'
 import { api } from '@/api/index'
@@ -11,16 +12,23 @@ import LogViewer from '@/components/LogViewer.vue'
 import StartConfirmDialog from '@/components/StartConfirmDialog.vue'
 import TaskResultDialog from '@/components/TaskResultDialog.vue'
 
+const accountStore = useAccountStore()
 const task = useTaskStore()
 const config = useConfigStore()
 
 const dryRun = ref(false)
 const maxIterations = ref(100)
+// 默认取后台配置的搜索关键词；用户手动改过则以输入值为准（清空则不检索）
+const keywordOverride = ref<string | null>(null)
+const searchKeyword = computed({
+  get: () => keywordOverride.value ?? config.config?.douyin.search_keyword ?? '单身奶爸',
+  set: (v: string) => { keywordOverride.value = v },
+})
 const initialLoading = ref(true)
 const showStartConfirm = ref(false)
 const showResultDialog = ref(false)
 
-const dailyLimit = computed(() => config.config?.delivery.daily_limit ?? 80)
+const dailyLimit = computed(() => config.config?.douyin.daily_limit ?? 80)
 
 const stateTagType: Record<TaskState, 'info' | 'success' | 'warning' | 'primary' | 'danger'> = {
   idle: 'info',
@@ -48,22 +56,27 @@ const stopRequested = computed(() => task.status?.stop_requested ?? false)
 const decisions = computed(() => task.status?.last_decisions ?? [])
 const actionStats = computed(() => task.status?.action_stats ?? null)
 
-const totalScanned = computed(() => task.status?.stats?.total_scanned ?? 0)
-const totalApplied = computed(() => task.status?.stats?.total_applied ?? 0)
-const totalSkipped = computed(() => task.status?.stats?.total_skipped ?? 0)
-const blacklistSkipped = computed(() => task.status?.stats?.blacklist_skipped ?? 0)
-const duplicateSkipped = computed(() => task.status?.stats?.duplicate_skipped ?? 0)
-const lowScoreSkipped = computed(() => task.status?.stats?.low_score_skipped ?? 0)
-const excludedSkipped = computed(() => task.status?.stats?.excluded_skipped ?? 0)
+const sentCount = computed(() => {
+  const s = task.status?.stats
+  return s ? (s.sent_count ?? s.total_applied ?? 0) : 0
+})
 
 const statItems = computed(() => [
-  { label: '扫描', value: totalScanned.value },
-  { label: '投递', value: totalApplied.value },
-  { label: '跳过', value: totalSkipped.value },
-  { label: '黑名单', value: blacklistSkipped.value },
-  { label: '去重', value: duplicateSkipped.value },
-  { label: '低分', value: lowScoreSkipped.value },
-  { label: '排除', value: excludedSkipped.value },
+  { label: '当前视频', value: task.status?.stats?.video_index ?? 1 },
+  { label: '本视频已处理', value: task.status?.stats?.current_video_processed ?? 0 },
+  { label: '已切视频', value: task.status?.stats?.videos_switched ?? 0 },
+  { label: '误点纠正', value: task.status?.stats?.recovered_count ?? 0 },
+  { label: '点击头像', value: task.status?.stats?.clicked_count ?? 0 },
+  { label: '已发私信', value: sentCount.value },
+  { label: '扫描评论', value: task.status?.stats?.scanned_count ?? 0 },
+  { label: '去重', value: task.status?.stats?.duplicate_skipped ?? 0 },
+  { label: '对象不匹配', value: task.status?.stats?.mismatch_skipped ?? 0 },
+  { label: '意向跳过', value: task.status?.stats?.intent_skipped ?? 0 },
+  { label: '主页身份跳过', value: task.status?.stats?.profile_filter_skipped ?? 0 },
+  { label: '已回复', value: task.status?.stats?.replied_count ?? 0 },
+  { label: '已转化', value: task.status?.stats?.converted_count ?? 0 },
+  { label: '失败', value: task.status?.stats?.failed_skipped ?? 0 },
+  { label: '跳过', value: task.status?.stats?.total_skipped ?? 0 },
 ])
 
 const actionItems = computed(() => [
@@ -75,22 +88,34 @@ const actionItems = computed(() => [
 ])
 
 async function handleStart() {
+  if (!accountStore.account) {
+    ElMessage.warning('请先在右上角选择当前账号后再启动')
+    accountStore.requestSelect()
+    return
+  }
   // dry_run 模式直接启动，无需确认
   if (dryRun.value) {
     await doStart()
     return
   }
-  // 真实投递：弹出确认弹窗
+  // 真实私信：弹出确认弹窗
   showStartConfirm.value = true
 }
 
 async function doStart() {
+  if (!accountStore.account) {
+    ElMessage.warning('请先在右上角选择当前账号后再启动')
+    accountStore.requestSelect()
+    return
+  }
   const ok = await task.startTask({
     dry_run: dryRun.value,
     max_iterations: maxIterations.value,
+    search_keyword: searchKeyword.value,
+    account: accountStore.account,
   })
   if (ok) {
-    ElMessage.success(dryRun.value ? '模拟任务已启动' : '投递任务已启动')
+    ElMessage.success(dryRun.value ? '模拟任务已启动' : '抖音评论私信任务已启动')
   } else {
     ElMessage.error(task.error || '启动失败')
   }
@@ -151,20 +176,18 @@ onUnmounted(() => {
 <template>
   <div class="view-monitor">
     <!-- 启动确认弹窗 -->
-    <StartConfirmDialog
-      v-model="showStartConfirm"
-      @confirm="doStart"
-    />
+    <StartConfirmDialog v-model="showStartConfirm" @confirm="doStart" />
 
-    <!-- 投递结果卡片 -->
-    <TaskResultDialog
-      v-model="showResultDialog"
-      :status="task.status"
-    />
+    <!-- 任务结果卡片 -->
+    <TaskResultDialog v-model="showResultDialog" :status="task.status" />
 
     <!-- 控制条 -->
     <el-card class="block-card" shadow="never">
       <div class="control-bar">
+        <div class="control-item">
+          <span class="control-text">搜索关键词</span>
+          <el-input v-model="searchKeyword" style="width: 180px" placeholder="留空不检索" clearable />
+        </div>
         <div class="control-item">
           <el-switch v-model="dryRun" />
           <span class="control-text">Dry Run 模式：仅模拟流程不真实点击</span>
@@ -172,7 +195,7 @@ onUnmounted(() => {
         </div>
         <div class="control-item">
           <span class="control-text">最大轮数</span>
-          <el-input-number v-model="maxIterations" :min="1" :max="200" />
+          <el-input-number v-model="maxIterations" :min="1" :max="500" />
         </div>
         <div class="control-actions">
           <el-button
@@ -243,7 +266,7 @@ onUnmounted(() => {
     <!-- 进度卡片 -->
     <el-card class="block-card" shadow="never">
       <template #header>
-        <span class="card-title">投递进度</span>
+        <span class="card-title">私信进度</span>
       </template>
       <div class="progress-section">
         <el-progress
@@ -252,7 +275,7 @@ onUnmounted(() => {
           :text-inside="true"
         />
         <div class="progress-text">
-          已投递 <b>{{ totalApplied }}</b> / 上限 <b>{{ dailyLimit }}</b>
+          已发私信 <b>{{ sentCount }}</b> / 上限 <b>{{ dailyLimit }}</b>
         </div>
       </div>
 

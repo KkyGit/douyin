@@ -5,13 +5,15 @@ import { useTaskStore } from '@/stores/task'
 const taskStore = useTaskStore()
 const terminalRef = ref<HTMLElement | null>(null)
 
-// 拟投列表：识别完成后立即显示，投递过程实时更新状态
+// 评论处理计划：识别后立即显示，运行过程实时更新状态
 const planItems = computed(() => taskStore.plan)
 
 const STATUS_META: Record<string, { icon: string; cls: string; label: string }> = {
-  pending: { icon: '⏳', cls: 'st-pending', label: '待投' },
-  applying: { icon: '⏺', cls: 'st-applying', label: '投递中' },
-  applied: { icon: '✓', cls: 'st-applied', label: '已投' },
+  pending: { icon: '⏳', cls: 'st-pending', label: '待处理' },
+  applying: { icon: '⏺', cls: 'st-applying', label: '处理中' },
+  clicked: { icon: '⏺', cls: 'st-applying', label: '已点头像' },
+  applied: { icon: '✓', cls: 'st-applied', label: '已私信' },
+  sent: { icon: '✓', cls: 'st-applied', label: '已私信' },
   skipped: { icon: '⏭', cls: 'st-skipped', label: '跳过' },
   failed: { icon: '✗', cls: 'st-failed', label: '失败' },
 }
@@ -39,23 +41,24 @@ watch(
       <span class="terminal-dot red clickable" @click="taskStore.stopAndExit()" title="停止任务并恢复窗口" />
       <span class="terminal-dot yellow" />
       <span class="terminal-dot green" />
-      <span class="terminal-title">boss-auto @ delivery ~ %</span>
+      <span class="terminal-title">douyin-dm @ comments ~ %</span>
       <span class="terminal-status" v-if="taskStore.isRunning">
         <span class="blink">▋</span> RUNNING
       </span>
       <span class="terminal-status done" v-else-if="taskStore.isCompleted">DONE</span>
     </div>
-    <!-- 本轮拟投列表：识别完成后立即列出，状态实时刷新 -->
+    <!-- 本轮评论处理列表：识别后立即列出，状态实时刷新 -->
     <div v-if="planItems.length" class="plan-board">
-      <div class="plan-head">本轮拟投 {{ planItems.length }} 家</div>
+      <div class="plan-head">本轮评论 {{ planItems.length }} 条</div>
       <div
         v-for="(p, i) in planItems"
-        :key="`${p.company}-${p.title}-${i}`"
+        :key="`${p.username}-${i}`"
         class="plan-item"
         :class="planMeta(p.status).cls"
       >
         <span class="plan-icon">{{ planMeta(p.status).icon }}</span>
-        <span class="plan-name" :title="`${p.company} / ${p.title}`">{{ p.company }} · {{ p.title }}</span>
+        <span class="plan-name" :title="p.username">{{ p.username }}</span>
+        <span class="plan-status">{{ planMeta(p.status).label }}</span>
         <span class="plan-reason" v-if="p.status === 'skipped' || p.status === 'failed'">{{ p.reason }}</span>
       </div>
     </div>
@@ -106,7 +109,7 @@ watch(
   overflow-y: auto;
 }
 
-/* ===== 本轮拟投列表（识别完成后显示，状态实时刷新） ===== */
+/* ===== 本轮评论处理列表 ===== */
 .plan-board {
   flex-shrink: 0;
   max-height: 40vh;
@@ -154,6 +157,12 @@ watch(
   text-overflow: ellipsis;
   flex: 1;
   min-width: 0;
+}
+
+.plan-status {
+  flex-shrink: 0;
+  color: #8b949e;
+  font-size: 11px;
 }
 
 .plan-reason {

@@ -11,10 +11,11 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import re
 import time
+from datetime import date
 from pathlib import Path
-from typing import Any
 
 import requests
 
@@ -23,65 +24,89 @@ from app.utils.logger import get_logger
 logger = get_logger(__name__)
 
 
-# ----------------- Prompt 模板 -----------------
+# 状态检测不返回坐标，可缩放输入图以降低视觉 token 编码耗时
+# （3024x1654 整图约 12s，缩到 1512 宽约 2.5s；弹窗/验证码文字仍清晰可辨）
+STATE_DETECT_MAX_WIDTH = 1512
 
-_PROMPT_RECOGNIZE_JOBS = """分析这张Boss直聘职位列表截图，返回JSON格式：
+
+# ----------------- 抖音电脑版 Prompt -----------------
+
+# 抖音自动化是一个「状态机」流程：视频流 → 评论区 → 个人主页 → 私信侧边栏。
+# 每步操作前先识别当前处于哪一状态，据此决定下一步动作。
+_PROMPT_DOUYIN_STATE = """分析这张抖音电脑版客户端截图，判断当前界面所处的状态，只返回JSON：
 {
-  "jobs": [
-    {"company": "公司名", "title": "职位名", "salary": "薪资范围", "city": "城市", "tags": ["标签1","标签2"], "card_center": [x, y]}
-  ],
-  "page_state": "normal | limit_popup | captcha | login_expired",
-  "has_limit_popup": false,
-  "has_captcha": false
+  "state": "feed | comments | profile | dm | login | captcha | other",
+  "username": "当前界面显示的用户昵称（个人主页/私信面板时填写，否则留空）"
 }
-card_center 是每个职位卡片中心在截图中的像素坐标 [x, y]（左上角为原点）。
+字段说明：
+- feed：视频播放主界面，右侧是点赞/评论/收藏等竖排图标，评论区未打开
+- comments：视频右侧已展开评论面板（有一列评论，每条评论带头像和昵称）
+- profile：某用户的个人主页（顶部有头像、昵称、关注/私信按钮，下方是作品列表）
+- dm：个人主页右侧已打开私信聊天侧边栏（顶部是对方昵称，底部有输入框）
+- login：出现登录弹窗/需要登录
+- captcha：出现滑块/验证码/安全验证
+- other：以上都不是
 只返回JSON，不要其他文字。"""
 
-_PROMPT_RECOGNIZE_JOBS_LITE = """分析这张Boss直聘左侧职位列表截图，按从上到下的顺序返回每个卡片的JSON：
+# 识别评论面板里的评论者：每条评论左侧的圆形头像 + 昵称。
+# 返回头像中心坐标，供 Worker 逐个点击头像进入其主页。
+_PROMPT_DOUYIN_COMMENTS = """分析这张抖音评论区截图，从上到下识别每一条评论的发布者，返回JSON：
 {
-  "jobs": [
-    {"company": "公司名", "title": "职位名", "tags": ["标签1", "标签2"], "city": "城市名", "recruiter_type": "direct", "card_center": [x, y]}
+  "comments": [
+    {"username": "用户昵称", "avatar_center": [x, y], "comment_text": "评论正文"}
   ]
 }
-识别公司名、职位名、职位标签、城市、招聘方类型和卡片中心坐标，用于快速筛选和精确定位。不要识别薪资等其他信息。
-标签是卡片上显示的技术或方向关键词（如 Python、大模型、NLP、RAG 等）。
-city 是职位卡片显示的完整位置串：如卡片显示"深圳·南山区"返回"深圳·南山区"（市·区格式，原样保留）；识别不到返回空字符串。
-recruiter_type 是招聘方类型："headhunter"=猎头职位（公司名含"猎头"、招聘者身份为"猎头顾问"或卡片带"猎头"标记），"agent"=代招职位（卡片带"代招"标记），其余一律"direct"；识别不到返回"direct"。
-card_center 是该职位卡片中心在图片中的像素坐标 [x, y]（图片左上角为原点(0,0)），取卡片矩形区域的几何中心。
-按卡片在列表中从上到下的顺序输出。
+要求：
+- 只识别评论区里带头像的普通用户评论，忽略「作者」置顶标签、广告、空白占位
+- avatar_center 是该条评论左侧圆形头像的中心像素坐标 [x, y]（图片左上角为原点）
+- comment_text 是该用户评论的正文内容；识别不到时留空字符串 ""
+- 按评论从上到下的顺序输出
+- 昵称识别不准时按看到的原样返回，识别不到头像的条目跳过
 只返回JSON，不要其他文字。"""
 
-_PROMPT_PREFLIGHT = """分析这张Boss直聘页面截图，返回JSON格式：
+# 识别个人主页顶部的身份信息，用于排除同行/营销号
+_PROMPT_DOUYIN_PROFILE_INFO = """分析这张抖音个人主页截图，只识别顶部个人资料区的身份信息，返回JSON：
 {
-  "logged_in": true/false,
-  "resume_uploaded": true/false,
-  "resume_completeness": "high/medium/low/none",
-  "has_search_direction": true/false,
-  "current_page": "home/jobs/resume/chat/other"
+  "username": "用户昵称",
+  "works_count": "0",
+  "following_count": "360",
+  "followers_count": "53",
+  "likes_count": "39",
+  "douyin_id": "60658294"
 }
+字段说明：
+- works_count：作品数量（顶部「作品 0」或作品页签旁数字）
+- following_count：「关注」后面的数字
+- followers_count：「粉丝」后面的数字
+- likes_count：「获赞」后面的数字
+- douyin_id：「抖音号」后面的字符串，只保留号码本身，不要带「抖音号：」
+- 如果数字带「万/w/k/千」，按画面原样保留，例如「1.2万」「3k」
+- 任一字段识别不到时填空字符串 ""
 只返回JSON，不要其他文字。"""
 
-_PROMPT_FIND_BUTTON = """分析这张Boss直聘页面截图，找到"{button_text}"按钮的位置，返回JSON格式：
+# 识别视频播放页上这条视频的发布日期，用于排除长期未更新/营销同行
+_PROMPT_DOUYIN_VIDEO_DATE = """今天是 {today}。分析这张抖音视频左下角的信息栏，识别这条视频的发布时间并换算成标准日期，返回JSON：
+{{
+  "publish_date": "YYYY-MM-DD",
+  "raw_text": "6天前"
+}}
+要求：
+- 发布时间通常在圆点「·」后面，例如「@作者 文案 · 6天前」「@作者 文案 · 2025年3月1日」「@作者 文案 · 3小时前」
+- raw_text 原样抄录画面上的时间文字；publish_date 结合「今天是 {today}」换算成 YYYY-MM-DD
+- 换算参考：「刚刚 / N分钟前 / N小时前 / 今天 / 昨天」→ 今天或昨天；「前天」→ 减 2 天；「N天前」→ 减 N 天；「N周前」→ 减 7×N 天；「N个月前」→ 减 30×N 天；「N年前」→ 减 365×N 天；无年份的「12月20日」按 {year} 年补全；「上周X」按最近 7 天内推算
+- 只取这条视频本身的发布时间，不要返回评论时间或作者注册时间
+- 找不到发布时间时两个字段都填空字符串 ""
+只返回JSON，不要其他文字。"""
+
+# 通用「找元素」：给一段中文描述，让 VLM 返回该元素中心坐标。
+# 用于定位右侧评论图标、「私信」按钮、私信输入框、发送按钮等无文字或文字很小的图标按钮。
+_PROMPT_DOUYIN_FIND_ELEMENT = """分析这张抖音电脑版客户端截图，找到{description}的位置，返回JSON：
 {{
   "found": true/false,
-  "button_center": [x, y]
+  "center": [x, y]
 }}
-button_center 是按钮中心的像素坐标 [x, y]（截图左上角为原点）。
-如果找不到该按钮，found 设为 false。
-只返回JSON，不要其他文字。"""
-
-_PROMPT_DETECT_NAV = """分析这张Boss直聘页面截图，返回JSON格式：
-{{
-  "current_page": "home/jobs/resume/chat/other",
-  "nav_jobs_active": true/false,
-  "has_job_list": true/false,
-  "nav_jobs_button": [x, y] 或 null
-}}
-字段说明：
-- current_page: 当前所在页面类型（jobs=职位推荐/列表, resume=简历, chat=消息/聊天, home=首页, other=其他）
-- nav_jobs_active: 顶部导航栏的「职位」tab 是否处于选中状态（文字为绿色/高亮表示选中）
-- has_job_list: 页面主体区域是否显示职位卡片列表（非聊天列表、非简历表单）
-- nav_jobs_button: 顶部导航栏「职位」tab 的中心像素坐标 [x,y]（截图左上角为原点），找不到则 null
+center 是目标元素中心的像素坐标 [x, y]（截图左上角为原点）。找不到则 found 设为 false。
+定位注意：右侧操作栏从上到下通常是「作者头像 → 爱心点赞 → 圆角对话气泡评论图标（下方带评论数字）→ 星形收藏 → 分享箭头」。评论图标是爱心正下方的对话气泡，不是头像、不是爱心、不是星星；请按相邻图标的相对位置判断。
 只返回JSON，不要其他文字。"""
 
 
@@ -98,161 +123,73 @@ class VLMEngine:
             logger.warning("未知 VLM 模式 %s，降级为 disabled", self.mode)
             self.mode = "disabled"
 
-    # ----------------- 公共接口 -----------------
+        # remote 模式缺密钥时提前告警：否则每轮识别都静默返回 error，
+        # 表现为「识别不到评论/界面状态 → 流程停止」，很难定位
+        if self.mode == "remote" and not (
+            config.get("remote_api_key") or os.environ.get("DEEPSEEK_API_KEY")
+        ):
+            logger.warning(
+                "VLM 为 remote 模式但未配置密钥：请设置环境变量 DEEPSEEK_API_KEY "
+                "或填写 model_config.yaml 的 remote_api_key"
+            )
 
-    def recognize_jobs(self, screenshot_path: str | Path) -> dict:
-        """识别职位列表截图，返回结构化数据"""
-        if self.mode == "disabled":
-            return {"jobs": [], "page_state": "unknown", "error": "VLM disabled"}
-        return self._call_with_retry(screenshot_path, _PROMPT_RECOGNIZE_JOBS)
+    # ----------------- 抖音电脑版 -----------------
 
-    def recognize_jobs_lite(self, screenshot_path: str | Path) -> dict:
-        """轻量识别：只识别公司名、职位名和标签（用于快速筛选）
+    def detect_douyin_state(self, screenshot_path: str | Path) -> dict:
+        """识别抖音当前界面状态（feed/comments/profile/dm/login/captcha/other）
 
-        相比 recognize_jobs：
-        - 只识别 company + title + tags，不识别 salary/city/card_center
-        - prompt 更短，VLM 输出更少，识别更快
-        - 配合列表区域截图（take_list_screenshot）使用，大幅减少 VLM 输入量
-        - tags 保留技术栈/方向关键词，确保评分关键词（NLP/大模型/LLM 等）不漏
+        状态检测不需要坐标，缩放输入图以降低视觉 token 耗时。
 
         Returns:
-            {"jobs": [{"company": "...", "title": "...", "tags": [...]}, ...]}
+            {"state": ..., "username": ...}  失败时含 "error"
         """
         if self.mode == "disabled":
-            return {"jobs": [], "error": "VLM disabled"}
-        return self._call_with_retry(screenshot_path, _PROMPT_RECOGNIZE_JOBS_LITE)
+            return {"state": "unknown", "username": "", "error": "VLM disabled"}
+        return self._call_with_retry(
+            screenshot_path, _PROMPT_DOUYIN_STATE, max_width=STATE_DETECT_MAX_WIDTH
+        )
 
-    def check_preflight(self, screenshot_path: str | Path) -> dict:
-        """前置检测：分析页面状态"""
-        if self.mode == "disabled":
-            return {
-                "logged_in": None,
-                "resume_uploaded": None,
-                "has_search_direction": None,
-            }
-        return self._call_with_retry(screenshot_path, _PROMPT_PREFLIGHT)
-
-    def find_button(self, screenshot_path: str | Path, button_text: str) -> dict:
-        """在截图中查找指定按钮的位置"""
-        if self.mode == "disabled":
-            return {"found": False, "error": "VLM disabled"}
-        prompt = _PROMPT_FIND_BUTTON.format(button_text=button_text)
-        return self._call_with_retry(screenshot_path, prompt)
-
-    def find_button_precise(
-        self,
-        screenshot_path: str | Path,
-        button_text: str,
-        crop_ratio: tuple = (0.5, 0.0, 1.0, 1.0),
-    ) -> dict:
-        """精确查找按钮：先裁剪指定区域识别（小图坐标更准），找不到再全图兜底
-
-        qwen3-vl:4b 等小模型在全图上像素坐标识别不准（语义判断正确但坐标偏移大），
-        裁剪到目标区域后图变小，坐标精度显著提升。
-
-        Args:
-            screenshot_path: 截图路径
-            button_text: 按钮文字
-            crop_ratio: 裁剪区域比例 (left, top, right, bottom)，相对截图尺寸
-                        默认 (0.5, 0, 1.0, 1.0) = 右半部分（Boss 详情页按钮在右侧）
+    def recognize_douyin_comments(self, screenshot_path: str | Path) -> dict:
+        """识别评论面板中的评论者（昵称 + 头像中心坐标 + 评论正文）
 
         Returns:
-            {"found": bool, "button_center": [x, y]}  坐标为全图坐标
+            {"comments": [{"username": ..., "avatar_center": [x, y],
+                           "comment_text": ...}, ...]}
+            失败时含 "error"
         """
         if self.mode == "disabled":
-            return {"found": False, "error": "VLM disabled"}
+            return {"comments": [], "error": "VLM disabled"}
+        result = self._call_with_retry(screenshot_path, _PROMPT_DOUYIN_COMMENTS)
+        if isinstance(result, dict) and isinstance(result.get("comments"), list):
+            # 过滤非法项：必须是 dict 且带二元坐标；comment_text 识别不到留空，不过滤
+            kept: list[dict] = []
+            for c in result["comments"]:
+                if not (isinstance(c, dict)
+                        and isinstance(c.get("avatar_center"), (list, tuple))
+                        and len(c["avatar_center"]) == 2):
+                    continue
+                item = dict(c)
+                item["comment_text"] = str(item.get("comment_text") or "")
+                kept.append(item)
+            result["comments"] = kept
+        return result
 
-        from PIL import Image
-
-        try:
-            img = Image.open(str(screenshot_path))
-            w, h = img.size
-            crop_box = (
-                int(w * crop_ratio[0]),
-                int(h * crop_ratio[1]),
-                int(w * crop_ratio[2]),
-                int(h * crop_ratio[3]),
-            )
-            cropped = img.crop(crop_box)
-            tmp_path = str(screenshot_path).replace(".png", "_crop.png")
-            cropped.save(tmp_path)
-            logger.info(
-                "find_button_precise 裁剪 %s: 原图 %dx%d -> 裁剪区 %s (%dx%d)",
-                button_text, w, h, crop_box,
-                crop_box[2] - crop_box[0], crop_box[3] - crop_box[1],
-            )
-        except Exception as e:
-            logger.warning("裁剪失败，降级全图识别: %s", e)
-            return self.find_button(screenshot_path, button_text)
-
-        # 先在裁剪区域找
-        result = self.find_button(tmp_path, button_text)
-        if result.get("found") and result.get("button_center"):
-            cx = int(result["button_center"][0]) + crop_box[0]
-            cy = int(result["button_center"][1]) + crop_box[1]
-            logger.info(
-                "find_button_precise 裁剪区命中: %s 裁剪坐标=%s -> 全图=(%d,%d)",
-                button_text, result["button_center"], cx, cy,
-            )
-            return {"found": True, "button_center": [cx, cy]}
-
-        # 裁剪区找不到 → 全图兜底
-        logger.info("find_button_precise 裁剪区未命中 %s，全图兜底", button_text)
-        return self.find_button(screenshot_path, button_text)
-
-    def detect_nav_state(self, screenshot_path: str | Path) -> dict:
-        """检测当前页面导航状态
-
-        返回字段：
-        - current_page: home/jobs/resume/chat/other
-        - nav_jobs_active: 导航栏「职位」tab 是否选中（绿色/高亮）
-        - has_job_list: 页面主体是否有职位卡片列表
-        - nav_jobs_button: 导航栏「职位」tab 的中心坐标 [x,y] 或 None
-        """
-        if self.mode == "disabled":
-            return {
-                "current_page": "unknown",
-                "nav_jobs_active": None,
-                "has_job_list": None,
-                "nav_jobs_button": None,
-            }
-        return self._call_with_retry(screenshot_path, _PROMPT_DETECT_NAV)
-
-    def find_button_accurate(
+    def recognize_douyin_profile_info(
         self,
         screenshot_path: str | Path,
-        button_text: str,
-        ocr_engine=None,
         crop_ratio: tuple[float, float, float, float] | None = None,
-        fallback_to_center: bool = False,
     ) -> dict:
-        """VLM + OCR 组合精确定位按钮（支持区域裁剪）
-
-        策略（解决 qwen3-vl:4b 坐标不准问题）：
-        1. 若 crop_ratio 指定，先裁剪截图（缩小搜索范围，大幅提升精度）
-           - 如"立即沟通"在右半边详情区，用 crop_ratio=(0.5,0,1,1) 只搜右半边
-        2. OCR 优先：在裁剪图/全图中用 OCR 找文字坐标
-        3. OCR 未命中 → VLM find_button 兜底（在裁剪图中找）
-        4. 裁剪区都没命中：
-           - fallback_to_center=False（默认）→ 全图兜底
-           - fallback_to_center=True → 返回裁剪区中心点（适用于弹窗按钮在屏幕中央）
-        5. 坐标自动转换回全图坐标
-
-        Args:
-            screenshot_path: 截图路径
-            button_text: 按钮文字
-            ocr_engine: OCREngine 实例，None 则不使用 OCR
-            crop_ratio: 裁剪区域 (x1,y1,x2,y2) 比例，None 为全图
-            fallback_to_center: 裁剪区未命中时是否返回中心点（而非全图兜底）
+        """识别个人主页顶部身份信息（作品/关注/粉丝/获赞/抖音号）
 
         Returns:
-            {"found": bool, "button_center": [x,y], "source": "ocr"/"vlm"/"center"/"none"}
+            {"username": ..., "works_count": ..., "following_count": ...,
+             "followers_count": ..., "likes_count": ..., "douyin_id": ...}
+            失败时含 "error"
         """
-        search_path = screenshot_path
-        crop_offset = (0, 0)
-        crop_size = (0, 0)  # 裁剪图尺寸 (w, h)，用于坐标校验
+        if self.mode == "disabled":
+            return {"error": "VLM disabled"}
 
-        # 裁剪截图（缩小搜索范围）
+        search_path = screenshot_path
         if crop_ratio is not None:
             try:
                 from PIL import Image
@@ -260,118 +197,123 @@ class VLMEngine:
                 img = Image.open(str(screenshot_path))
                 w, h = img.size
                 crop_box = (
-                    int(w * crop_ratio[0]),
-                    int(h * crop_ratio[1]),
-                    int(w * crop_ratio[2]),
-                    int(h * crop_ratio[3]),
+                    int(w * crop_ratio[0]), int(h * crop_ratio[1]),
+                    int(w * crop_ratio[2]), int(h * crop_ratio[3]),
                 )
                 cropped = img.crop(crop_box)
-                search_path = str(screenshot_path).replace(".png", "_crop.png")
-                cropped.save(search_path)
-                crop_offset = (crop_box[0], crop_box[1])
-                crop_size = (crop_box[2] - crop_box[0], crop_box[3] - crop_box[1])
-                logger.info(
-                    "裁剪「%s」: 原图 %dx%d -> 裁剪区 %s (%dx%d)",
-                    button_text, w, h, crop_box,
-                    crop_size[0], crop_size[1],
-                )
+                tmp_path = str(screenshot_path).replace(".png", "_profilecrop.png")
+                cropped.save(tmp_path)
+                search_path = tmp_path
             except Exception as e:
-                logger.warning("裁剪失败，降级全图: %s", e)
+                logger.warning("主页身份识别裁剪失败，降级全图: %s", e)
                 search_path = screenshot_path
-                crop_offset = (0, 0)
-                crop_size = (0, 0)
 
-        def _valid_crop_coord(x: int, y: int) -> bool:
-            """校验坐标是否在裁剪图范围内（裁剪模式下）"""
-            if crop_size == (0, 0):
-                return True
-            ok = 0 <= x <= crop_size[0] and 0 <= y <= crop_size[1]
-            if not ok:
-                logger.warning(
-                    "坐标 (%d,%d) 超出裁剪图范围 %s，视为无效",
-                    x, y, crop_size,
-                )
-            return ok
+        return self._call_with_retry(
+            search_path, _PROMPT_DOUYIN_PROFILE_INFO, max_width=STATE_DETECT_MAX_WIDTH
+        )
 
-        # 1. OCR 优先（坐标精确）
-        if ocr_engine is not None and ocr_engine.mode != "disabled":
-            try:
-                ocr_result = ocr_engine.find_text(search_path, button_text)
-                if ocr_result.get("found") and ocr_result.get("center"):
-                    lx = ocr_result["center"][0]
-                    ly = ocr_result["center"][1]
-                    if _valid_crop_coord(lx, ly):
-                        cx = lx + crop_offset[0]
-                        cy = ly + crop_offset[1]
-                        logger.info(
-                            "OCR 定位「%s」成功: 裁剪坐标=%s -> 全图=(%d,%d)",
-                            button_text, ocr_result["center"], cx, cy,
-                        )
-                        return {
-                            "found": True,
-                            "button_center": [cx, cy],
-                            "bbox": ocr_result.get("bbox"),
-                            "source": "ocr",
-                        }
-                    logger.info("OCR 坐标越界「%s」，回退 VLM", button_text)
-                else:
-                    logger.info("OCR 未命中「%s」，回退 VLM", button_text)
-            except Exception as e:
-                logger.warning("OCR 定位异常，回退 VLM: %s", e)
+    def recognize_douyin_video_date(
+        self,
+        screenshot_path: str | Path,
+        crop_ratio: tuple[float, float, float, float] | None = None,
+    ) -> dict:
+        """识别视频播放页中当前视频的发布日期。
 
-        # 2. VLM 兜底（在裁剪图中找）
-        result = self.find_button(search_path, button_text)
-        if result.get("found") and result.get("button_center"):
-            lx = int(result["button_center"][0])
-            ly = int(result["button_center"][1])
-            if _valid_crop_coord(lx, ly):
-                cx = lx + crop_offset[0]
-                cy = ly + crop_offset[1]
-                logger.info(
-                    "VLM 定位「%s」: 裁剪坐标=%s -> 全图=(%d,%d)",
-                    button_text, result["button_center"], cx, cy,
-                )
-                return {"found": True, "button_center": [cx, cy], "source": "vlm"}
-            logger.info("VLM 坐标越界「%s」，全图兜底", button_text)
+        Returns:
+            {"publish_date": "YYYY-MM-DD"}，找不到或失败时 publish_date 为空 / 含 "error"
+        """
+        if self.mode == "disabled":
+            return {"error": "VLM disabled"}
 
-        # 3. 裁剪区没找到/坐标越界
+        search_path = screenshot_path
         if crop_ratio is not None:
-            # fallback_to_center 模式：直接返回裁剪区中心点（适用于弹窗按钮在屏幕中央）
-            if fallback_to_center and crop_size != (0, 0):
-                center_x = crop_offset[0] + crop_size[0] // 2
-                center_y = crop_offset[1] + crop_size[1] // 2
-                logger.info(
-                    "裁剪区未命中「%s」，返回中心点 (%d, %d)",
-                    button_text, center_x, center_y,
+            try:
+                from PIL import Image
+
+                img = Image.open(str(screenshot_path))
+                w, h = img.size
+                crop_box = (
+                    int(w * crop_ratio[0]), int(h * crop_ratio[1]),
+                    int(w * crop_ratio[2]), int(h * crop_ratio[3]),
                 )
-                return {"found": True, "button_center": [center_x, center_y], "source": "center"}
+                cropped = img.crop(crop_box)
+                tmp_path = str(screenshot_path).replace(".png", "_videodatecrop.png")
+                cropped.save(tmp_path)
+                search_path = tmp_path
+            except Exception as e:
+                logger.warning("裁剪视频日期区域失败: %s", e)
 
-            logger.info("裁剪区未命中「%s」，全图兜底", button_text)
-            # 全图用 OCR 再找一次
-            if ocr_engine is not None and ocr_engine.mode != "disabled":
-                try:
-                    ocr_result = ocr_engine.find_text(screenshot_path, button_text)
-                    if ocr_result.get("found") and ocr_result.get("center"):
-                        logger.info(
-                            "全图 OCR 定位「%s」成功: center=%s",
-                            button_text, ocr_result["center"],
-                        )
-                        return {
-                            "found": True,
-                            "button_center": ocr_result["center"],
-                            "bbox": ocr_result.get("bbox"),
-                            "source": "ocr",
-                        }
-                except Exception as e:
-                    logger.warning("全图 OCR 异常: %s", e)
-            result = self.find_button(screenshot_path, button_text)
-            if result.get("found"):
-                result["source"] = "vlm"
-            else:
-                result["source"] = "none"
-            return result
+        today = date.today()
+        prompt = _PROMPT_DOUYIN_VIDEO_DATE.format(
+            today=today.isoformat(), year=today.year,
+        )
+        return self._call_with_retry(
+            search_path, prompt, max_width=STATE_DETECT_MAX_WIDTH
+        )
 
-        result["source"] = "none"
+    def find_douyin_element(
+        self,
+        screenshot_path: str | Path,
+        description: str,
+        crop_ratio: tuple[float, float, float, float] | None = None,
+    ) -> dict:
+        """按中文描述在抖音截图中定位 UI 元素（评论图标/私信按钮/输入框/发送按钮等）
+
+        支持先裁剪指定区域（小图坐标更准），再把命中坐标换算回全图坐标。
+
+        Args:
+            screenshot_path: 截图路径
+            description: 元素描述，如「视频右侧的评论图标」「右上角的私信按钮」
+            crop_ratio: 裁剪区域 (left, top, right, bottom) 比例，None 为全图
+
+        Returns:
+            {"found": bool, "center": [x, y]}  坐标为全图坐标，失败含 "error"
+        """
+        if self.mode == "disabled":
+            return {"found": False, "error": "VLM disabled"}
+
+        search_path = screenshot_path
+        crop_box = None
+        if crop_ratio is not None:
+            try:
+                from PIL import Image
+
+                img = Image.open(str(screenshot_path))
+                w, h = img.size
+                crop_box = (
+                    int(w * crop_ratio[0]), int(h * crop_ratio[1]),
+                    int(w * crop_ratio[2]), int(h * crop_ratio[3]),
+                )
+                cropped = img.crop(crop_box)
+                tmp_path = str(screenshot_path).replace(".png", "_dycrop.png")
+                cropped.save(tmp_path)
+                search_path = tmp_path
+                logger.info(
+                    "find_douyin_element 裁剪「%s」: 原图 %dx%d -> %s",
+                    description, w, h, crop_box,
+                )
+            except Exception as e:
+                logger.warning("裁剪失败「%s」，降级全图: %s", description, e)
+                crop_box = None
+                search_path = screenshot_path
+
+        prompt = _PROMPT_DOUYIN_FIND_ELEMENT.format(description=description)
+        result = self._call_with_retry(search_path, prompt)
+        if not isinstance(result, dict):
+            return {"found": False, "error": "bad_response"}
+
+        if result.get("found") and isinstance(result.get("center"), (list, tuple)):
+            lx, ly = int(result["center"][0]), int(result["center"][1])
+            if crop_box:
+                cx = lx + crop_box[0]
+                cy = ly + crop_box[1]
+                logger.info(
+                    "find_douyin_element 命中「%s」: 裁剪坐标=(%d,%d) -> 全图=(%d,%d)",
+                    description, lx, ly, cx, cy,
+                )
+                return {"found": True, "center": [cx, cy], "source": "vlm_crop"}
+            return {"found": True, "center": [lx, ly], "source": "vlm"}
+
         return result
 
     def test_connection(self) -> dict:
@@ -395,12 +337,14 @@ class VLMEngine:
 
     # ----------------- 内部实现 -----------------
 
-    def _call_with_retry(self, image_path: str | Path, prompt: str) -> dict:
+    def _call_with_retry(
+        self, image_path: str | Path, prompt: str, max_width: int | None = None
+    ) -> dict:
         """带重试的 VLM 调用"""
         last_error: str | None = None
         for attempt in range(1, self.max_retries + 2):  # 至少调用 1 次
             try:
-                return self._call_vlm(image_path, prompt)
+                return self._call_vlm(image_path, prompt, max_width=max_width)
             except Exception as e:
                 last_error = str(e)
                 logger.warning(
@@ -410,9 +354,11 @@ class VLMEngine:
         logger.error("VLM 调用最终失败: %s", last_error)
         return {"error": last_error or "unknown"}
 
-    def _call_vlm(self, image_path: str | Path, prompt: str) -> dict:
+    def _call_vlm(
+        self, image_path: str | Path, prompt: str, max_width: int | None = None
+    ) -> dict:
         """统一调用入口"""
-        img_b64 = self._encode_image(image_path)
+        img_b64 = self._encode_image(image_path, max_width=max_width)
         if self.mode == "ollama":
             raw = self._call_ollama(img_b64, prompt)
         elif self.mode == "remote":
@@ -421,7 +367,31 @@ class VLMEngine:
             return {"error": "VLM disabled"}
         return self._parse_json_response(raw)
 
-    def _encode_image(self, image_path: str | Path) -> str:
+    def _encode_image(self, image_path: str | Path, max_width: int | None = None) -> str:
+        """编码图片为 base64
+
+        max_width: 超过该宽度则等比缩小后再编码。图像编码（视觉 token）耗时
+        与像素数近似线性：整图 3024x1654 约 4175 token、约 12s；缩到 1512
+        宽后约 1355 token、约 2.5s。仅用于不需要坐标的识别（如状态检测）。
+        """
+        if max_width:
+            try:
+                import io
+
+                from PIL import Image
+
+                img = Image.open(image_path)
+                if img.width > max_width:
+                    ratio = max_width / img.width
+                    img = img.convert("RGB").resize(
+                        (max_width, max(1, round(img.height * ratio))),
+                        Image.LANCZOS,
+                    )
+                    buf = io.BytesIO()
+                    img.save(buf, format="PNG")
+                    return base64.b64encode(buf.getvalue()).decode()
+            except Exception as e:
+                logger.warning("图片缩放失败，改用原图: %s", e)
         with open(image_path, "rb") as f:
             return base64.b64encode(f.read()).decode()
 
@@ -442,11 +412,8 @@ class VLMEngine:
         except json.JSONDecodeError as e:
             logger.error("VLM 返回非 JSON 内容: %s", content[:200])
             return {"error": f"JSON 解析失败: {e}", "raw": content[:500]}
-        # VLM 可能返回 list 而非 dict，包装为 {"jobs": [...]} 或返回错误
+        # 抖音方法均要求 dict 结构，非 dict 统一返回错误
         if not isinstance(result, dict):
-            if isinstance(result, list):
-                logger.warning("VLM 返回 list 而非 dict，自动包装为 {\"jobs\": [...]}")
-                return {"jobs": result}
             logger.warning("VLM 返回非 dict: %s", type(result).__name__)
             return {"error": f"返回类型异常: {type(result).__name__}", "raw": content[:500]}
         return result
@@ -456,22 +423,40 @@ class VLMEngine:
     def _call_ollama(self, img_b64: str, prompt: str) -> str:
         url = self.config.get("ollama_url", "http://localhost:11434").rstrip("/")
         model = self.config.get("ollama_model", "qwen2.5vl:3b")
-        # qwen3 系列需要在 prompt 中加 /no_think 才能真正关闭 thinking 模式
-        # （API 的 think:false 参数对 qwen3-vl 不生效，会导致 content 为空、坐标为 thinking 中间值）
-        full_prompt = f"{prompt}\n/no_think"
+        # 必须显式指定 num_ctx：ollama 默认按模型最大上下文（qwen3-vl 为 262144）
+        # 预分配 KV 缓存，实测占用 42GB，在 64GB 机器上与 Chrome 抢占内存后
+        # 推理速度掉到 1/10（状态检测 0.4s → 10s）。16384 足够容纳整图
+        # （3024x1654 ≈ 4200 prompt token）与输出。
+        num_ctx = int(self.config.get("num_ctx", 16384))
+        temperature = float(self.config.get("temperature", 0.1))
+        # 会话常驻，避免两次运行之间模型被卸载后从外置硬盘重新加载（约 10s）
+        keep_alive = str(self.config.get("keep_alive", "30m"))
+        # 思考模型（如 qwen3-vl:4b / 8b 的 thinking 版）需要在 prompt 末尾加
+        # /no_think 才能真正减少思考（API 的 think:false 对它不生效）。
+        # 非思考模型（instruct 版）相反：实测同一请求带 think:false + /no_think
+        # 会走异常慢路径（24.76s），去掉后 3.45s，输出完全一致。
+        is_thinking_model = "instruct" not in model.lower()
+        full_prompt = f"{prompt}\n/no_think" if is_thinking_model else prompt
+        payload = {
+            "model": model,
+            "messages": [{"role": "user", "content": full_prompt, "images": [img_b64]}],
+            "format": "json",
+            "stream": False,
+            "keep_alive": keep_alive,
+            "options": {
+                "num_ctx": num_ctx,
+                "temperature": temperature,
+            },
+        }
+        if is_thinking_model:
+            payload["think"] = False
         # 带连接重试的调用（ollama 崩溃/重启时自动等待恢复）
         max_retries = 3
         for attempt in range(1, max_retries + 1):
             try:
                 resp = requests.post(
                     f"{url}/api/chat",
-                    json={
-                        "model": model,
-                        "messages": [{"role": "user", "content": full_prompt, "images": [img_b64]}],
-                        "format": "json",
-                        "stream": False,
-                        "think": False,
-                    },
+                    json=payload,
                     timeout=self.timeout,
                 )
                 resp.raise_for_status()
@@ -535,23 +520,35 @@ class VLMEngine:
 
     def _call_remote(self, img_b64: str, prompt: str) -> str:
         url = self.config.get("remote_url", "").rstrip("/")
-        api_key = self.config.get("remote_api_key", "")
+        # 密钥优先取配置，其次读环境变量（配置文件在 git 跟踪范围内，
+        # 把 key 写进 yaml 有提交泄露风险，推荐用 DEEPSEEK_API_KEY 注入）
+        api_key = self.config.get("remote_api_key") or os.environ.get(
+            "DEEPSEEK_API_KEY", ""
+        )
         model = self.config.get("remote_model", "gpt-4o")
         if not url:
             raise ValueError("remote_url 未配置")
+        if not api_key:
+            raise ValueError("remote_api_key 未配置（可设置环境变量 DEEPSEEK_API_KEY）")
+        payload = {
+            "model": model,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{img_b64}"}},
+                ],
+            }],
+            "response_format": {"type": "json_object"},
+        }
+        # DeepSeek 的 deepseek-flash 默认开启思考模式：截图提取只要求按 schema
+        # 输出，思考会让单次耗时增加 3~5 倍。OpenAI 等其他端点不接受该字段，
+        # 因此仅在配置显式开启时发送。
+        if self.config.get("remote_disable_thinking"):
+            payload["thinking"] = {"type": "disabled"}
         resp = requests.post(
             f"{url}/chat/completions",
-            json={
-                "model": model,
-                "messages": [{
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": prompt},
-                        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{img_b64}"}},
-                    ],
-                }],
-                "response_format": {"type": "json_object"},
-            },
+            json=payload,
             headers={"Authorization": f"Bearer {api_key}"},
             timeout=self.timeout,
         )
@@ -560,7 +557,9 @@ class VLMEngine:
 
     def _test_remote(self) -> dict:
         url = self.config.get("remote_url", "").rstrip("/")
-        api_key = self.config.get("remote_api_key", "")
+        api_key = self.config.get("remote_api_key") or os.environ.get(
+            "DEEPSEEK_API_KEY", ""
+        )
         model = self.config.get("remote_model", "")
         # api_key 脱敏：仅显示前 4 + 后 4 位，避免日志泄露密钥
         if len(api_key) >= 8:

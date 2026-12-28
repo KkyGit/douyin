@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
-import { Refresh, Search, Promotion, CircleClose, TrendCharts } from '@element-plus/icons-vue'
+import { Refresh, Pointer, ChatDotRound, CircleClose, TrendCharts } from '@element-plus/icons-vue'
 import { Line, Bar } from 'vue-chartjs'
 import {
   Chart as ChartJS,
@@ -19,7 +19,7 @@ import {
 } from 'chart.js'
 import StatCard from '@/components/StatCard.vue'
 import { getDailyStats } from '@/api/stats'
-import type { DailyStats } from '@/api/types'
+import type { DouyinTodayStats } from '@/api/types'
 
 ChartJS.register(
   Title,
@@ -40,35 +40,35 @@ const rangeOptions = [
 ]
 
 const days = ref(7)
-const data = ref<DailyStats[]>([])
+const data = ref<DouyinTodayStats[]>([])
 const loading = ref(false)
 let loadSeq = 0
 
 const labels = computed(() => data.value.map((d) => d.date.slice(5))) // MM-DD
 
-const sum = (sel: (d: DailyStats) => number) =>
+const sum = (sel: (d: DouyinTodayStats) => number) =>
   data.value.reduce((acc, d) => acc + sel(d), 0)
 
-const totalScanned = computed(() => sum((d) => d.total_scanned))
-const totalApplied = computed(() => sum((d) => d.total_applied))
+const totalClicked = computed(() => sum((d) => d.clicked_count))
+const totalSent = computed(() => sum((d) => d.sent_count))
 const totalSkipped = computed(() => sum((d) => d.total_skipped))
-const avgApplied = computed(() =>
-  data.value.length ? Math.round(totalApplied.value / data.value.length) : 0,
+const avgSent = computed(() =>
+  data.value.length ? Math.round(totalSent.value / data.value.length) : 0,
 )
 
 const summaryCards = computed(() => [
-  { title: '累计扫描', value: totalScanned.value, icon: Search, color: '#409eff', suffix: '个' },
-  { title: '累计投递', value: totalApplied.value, icon: Promotion, color: '#67c23a', suffix: '个' },
+  { title: '累计点击头像', value: totalClicked.value, icon: Pointer, color: '#409eff', suffix: '次' },
+  { title: '累计私信发送', value: totalSent.value, icon: ChatDotRound, color: '#67c23a', suffix: '条' },
   { title: '累计跳过', value: totalSkipped.value, icon: CircleClose, color: '#909399', suffix: '个' },
-  { title: '日均投递', value: avgApplied.value, icon: TrendCharts, color: '#e6a23c', suffix: '个' },
+  { title: '日均私信', value: avgSent.value, icon: TrendCharts, color: '#e6a23c', suffix: '条' },
 ])
 
 const lineData = computed<ChartData<'line'>>(() => ({
   labels: labels.value,
   datasets: [
     {
-      label: '扫描',
-      data: data.value.map((d) => d.total_scanned),
+      label: '头像点击',
+      data: data.value.map((d) => d.clicked_count),
       borderColor: '#409eff',
       backgroundColor: 'rgba(64, 158, 255, 0.15)',
       tension: 0.35,
@@ -77,8 +77,8 @@ const lineData = computed<ChartData<'line'>>(() => ({
       pointHoverRadius: 5,
     },
     {
-      label: '投递',
-      data: data.value.map((d) => d.total_applied),
+      label: '私信发送',
+      data: data.value.map((d) => d.sent_count),
       borderColor: '#67c23a',
       backgroundColor: 'rgba(103, 194, 58, 0.15)',
       tension: 0.35,
@@ -116,18 +116,18 @@ const barData = computed<ChartData<'bar'>>(() => ({
   labels: labels.value,
   datasets: [
     {
-      label: '黑名单',
-      data: data.value.map((d) => d.blacklist_skipped),
-      backgroundColor: '#f56c6c',
-    },
-    {
       label: '去重',
       data: data.value.map((d) => d.duplicate_skipped),
       backgroundColor: '#e6a23c',
     },
     {
-      label: '低分',
-      data: data.value.map((d) => d.low_score_skipped),
+      label: '对象不匹配',
+      data: data.value.map((d) => d.mismatch_skipped),
+      backgroundColor: '#f56c6c',
+    },
+    {
+      label: '失败',
+      data: data.value.map((d) => d.failed_skipped),
       backgroundColor: '#909399',
     },
   ],
@@ -206,7 +206,7 @@ onMounted(() => {
     <!-- 趋势折线图 -->
     <el-card shadow="never" class="block-card">
       <template #header>
-        <span class="card-title">投递趋势（扫描 / 投递 / 跳过）</span>
+        <span class="card-title">私信趋势（头像点击 / 私信发送 / 跳过）</span>
       </template>
       <div class="chart-wrap" v-loading="loading">
         <Line v-if="data.length" :data="lineData" :options="lineOptions" />
@@ -217,7 +217,7 @@ onMounted(() => {
     <!-- 跳过分布柱状图 -->
     <el-card shadow="never" class="block-card">
       <template #header>
-        <span class="card-title">跳过分布（黑名单 / 去重 / 低分）</span>
+        <span class="card-title">跳过分布（去重 / 对象不匹配 / 失败）</span>
       </template>
       <div class="chart-wrap" v-loading="loading">
         <Bar v-if="data.length" :data="barData" :options="barOptions" />
@@ -232,12 +232,12 @@ onMounted(() => {
       </template>
       <el-table :data="data" stripe size="small" v-loading="loading" empty-text="暂无数据">
         <el-table-column prop="date" label="日期" width="120" />
-        <el-table-column prop="total_scanned" label="扫描" width="90" align="right" />
-        <el-table-column prop="total_applied" label="投递" width="90" align="right" />
+        <el-table-column prop="clicked_count" label="点击头像" width="100" align="right" />
+        <el-table-column prop="sent_count" label="发私信" width="90" align="right" />
         <el-table-column prop="total_skipped" label="跳过" width="90" align="right" />
-        <el-table-column prop="blacklist_skipped" label="黑名单" width="90" align="right" />
         <el-table-column prop="duplicate_skipped" label="去重" width="90" align="right" />
-        <el-table-column prop="low_score_skipped" label="低分" width="90" align="right" />
+        <el-table-column prop="mismatch_skipped" label="对象不匹配" width="110" align="right" />
+        <el-table-column prop="failed_skipped" label="失败" width="90" align="right" />
         <el-table-column label="上限达成" width="100" align="center">
           <template #default="{ row }">
             <el-tag v-if="row.limit_reached" type="danger" size="small">已达</el-tag>

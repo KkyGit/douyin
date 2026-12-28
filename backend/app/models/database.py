@@ -1,55 +1,27 @@
 """SQLite 数据库操作
 
-提供：
-- init_db() 初始化所有表
-- get_connection() 获取连接（调用方负责 with 关闭）
-- 通用 CRUD 辅助函数
+只保留抖音评论点击/私信维度的数据：
 
-表结构见方案第十四节。
+- douyin_click_events : 评论区头像点击事件（含未点击原因）
+- douyin_messages     : 私信发送记录（可关联点击事件）
+- config_history      : 配置变更历史
+
+提供：
+- init_db()        幂等初始化（含老库迁移）
+- get_connection() 获取连接（调用方负责 with 关闭）
+- 通用 CRUD 辅助 + 抖音业务便捷函数
 """
-import json
 import sqlite3
-import time
 from contextlib import contextmanager
 from datetime import datetime
-from typing import Any, Iterator, Optional
+from typing import Iterator, Optional
 
 from app.utils.paths import get_db_path
 from app.utils.logger import get_logger
 
 logger = get_logger(__name__)
 
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS applications (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    company_name TEXT NOT NULL,
-    job_title TEXT,
-    salary TEXT,
-    city TEXT,
-    job_score INTEGER,
-    score_reasons TEXT,
-    apply_time DATETIME DEFAULT CURRENT_TIMESTAMP,
-    status TEXT DEFAULT 'applied',
-    skip_reason TEXT
-);
-
-CREATE TABLE IF NOT EXISTS daily_stats (
-    date TEXT PRIMARY KEY,
-    total_scanned INTEGER DEFAULT 0,
-    total_applied INTEGER DEFAULT 0,
-    total_skipped INTEGER DEFAULT 0,
-    blacklist_skipped INTEGER DEFAULT 0,
-    duplicate_skipped INTEGER DEFAULT 0,
-    low_score_skipped INTEGER DEFAULT 0,
-    salary_skipped INTEGER DEFAULT 0,
-    headhunter_skipped INTEGER DEFAULT 0,
-    agent_skipped INTEGER DEFAULT 0,
-    city_skipped INTEGER DEFAULT 0,
-    limit_reached BOOLEAN DEFAULT 0,
-    start_time DATETIME,
-    end_time DATETIME
-);
-
+_SCHEMA_TABLES = """
 CREATE TABLE IF NOT EXISTS config_history (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     config_json TEXT,
@@ -57,23 +29,101 @@ CREATE TABLE IF NOT EXISTS config_history (
     changed_by TEXT DEFAULT 'web'
 );
 
-CREATE TABLE IF NOT EXISTS preflight_log (
+-- 评论区头像点击事件（clicked / sent / skipped / failed）
+CREATE TABLE IF NOT EXISTS douyin_click_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    check_time DATETIME DEFAULT CURRENT_TIMESTAMP,
-    browser_running BOOLEAN,
-    on_boss_page BOOLEAN,
-    logged_in BOOLEAN,
-    resume_uploaded BOOLEAN,
-    resume_completeness TEXT,
-    has_direction BOOLEAN,
-    screenshot_path TEXT,
-    errors TEXT
+    account TEXT DEFAULT '',
+    username TEXT NOT NULL,
+    normalized_username TEXT,
+    avatar_x INTEGER,
+    avatar_y INTEGER,
+    comment_text TEXT,
+    source TEXT DEFAULT 'comments',
+    status TEXT DEFAULT 'clicked',
+    skip_reason TEXT,
+    click_time DATETIME DEFAULT CURRENT_TIMESTAMP,
+    video_index INTEGER DEFAULT 1,
+    intent_keyword TEXT,
+    template_name TEXT
 );
 
-CREATE INDEX IF NOT EXISTS idx_applications_company ON applications(company_name);
-CREATE INDEX IF NOT EXISTS idx_applications_apply_time ON applications(apply_time);
-CREATE INDEX IF NOT EXISTS idx_applications_status ON applications(status);
+-- 私信发送记录（status 通常为 sent，也可记录 skipped/failed）
+CREATE TABLE IF NOT EXISTS douyin_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    click_event_id INTEGER,
+    account TEXT DEFAULT '',
+    username TEXT NOT NULL,
+    normalized_username TEXT,
+    panel_username TEXT,
+    message TEXT,
+    status TEXT DEFAULT 'sent',
+    skip_reason TEXT,
+    source TEXT,
+    send_time DATETIME DEFAULT CURRENT_TIMESTAMP,
+    video_index INTEGER DEFAULT 1,
+    intent_keyword TEXT,
+    template_name TEXT,
+    replied BOOLEAN DEFAULT 0,
+    converted BOOLEAN DEFAULT 0,
+    conversion_note TEXT,
+    updated_at DATETIME
+);
 """
+
+_SCHEMA_INDEXES = """
+CREATE INDEX IF NOT EXISTS idx_douyin_click_events_normalized_username
+    ON douyin_click_events(normalized_username);
+CREATE INDEX IF NOT EXISTS idx_douyin_click_events_click_time
+    ON douyin_click_events(click_time);
+CREATE INDEX IF NOT EXISTS idx_douyin_click_events_status
+    ON douyin_click_events(status);
+CREATE INDEX IF NOT EXISTS idx_douyin_click_events_video_index
+    ON douyin_click_events(video_index);
+
+CREATE INDEX IF NOT EXISTS idx_douyin_messages_normalized_username
+    ON douyin_messages(normalized_username);
+CREATE INDEX IF NOT EXISTS idx_douyin_messages_send_time
+    ON douyin_messages(send_time);
+CREATE INDEX IF NOT EXISTS idx_douyin_messages_status
+    ON douyin_messages(status);
+CREATE INDEX IF NOT EXISTS idx_douyin_messages_click_event_id
+    ON douyin_messages(click_event_id);
+CREATE INDEX IF NOT EXISTS idx_douyin_messages_video_index
+    ON douyin_messages(video_index);
+CREATE INDEX IF NOT EXISTS idx_douyin_messages_replied
+    ON douyin_messages(replied);
+CREATE INDEX IF NOT EXISTS idx_douyin_messages_converted
+    ON douyin_messages(converted);
+CREATE INDEX IF NOT EXISTS idx_douyin_click_events_account
+    ON douyin_click_events(account);
+CREATE INDEX IF NOT EXISTS idx_douyin_messages_account
+    ON douyin_messages(account);
+"""
+
+# 老版本 douyin_click_events 缺少的列 -> SQLite 列定义
+_DOUYIN_CLICK_MIGRATION_COLUMNS = {
+    "account": "TEXT DEFAULT ''",
+    "video_index": "INTEGER DEFAULT 1",
+    "intent_keyword": "TEXT",
+    "template_name": "TEXT",
+}
+
+# 老版本 douyin_messages 缺少的列 -> SQLite 列定义
+_DOUYIN_MESSAGE_MIGRATION_COLUMNS = {
+    "account": "TEXT DEFAULT ''",
+    "click_event_id": "INTEGER",
+    "normalized_username": "TEXT",
+    "panel_username": "TEXT",
+    "skip_reason": "TEXT",
+    "source": "TEXT",
+    "video_index": "INTEGER DEFAULT 1",
+    "intent_keyword": "TEXT",
+    "template_name": "TEXT",
+    "replied": "BOOLEAN DEFAULT 0",
+    "converted": "BOOLEAN DEFAULT 0",
+    "conversion_note": "TEXT",
+    "updated_at": "DATETIME",
+}
 
 
 def get_connection() -> sqlite3.Connection:
@@ -100,34 +150,23 @@ def get_cursor() -> Iterator[sqlite3.Cursor]:
         conn.close()
 
 
-def _migrate_schema(cur) -> None:
-    """数据库迁移：为已有表补充新列（CREATE TABLE IF NOT EXISTS 不会改已存在的表）"""
-    # daily_stats.salary_skipped（薪资过滤统计）
-    cur.execute("PRAGMA table_info(daily_stats)")
-    cols = [row[1] for row in cur.fetchall()]
-    if "salary_skipped" not in cols:
-        cur.execute("ALTER TABLE daily_stats ADD COLUMN salary_skipped INTEGER DEFAULT 0")
-        logger.info("迁移: daily_stats 增加 salary_skipped 列")
-    # 猎头/代招/城市过滤统计
-    for col in ("headhunter_skipped", "agent_skipped", "city_skipped"):
-        if col not in cols:
-            cur.execute(f"ALTER TABLE daily_stats ADD COLUMN {col} INTEGER DEFAULT 0")
-            logger.info("迁移: daily_stats 增加 %s 列", col)
+def _migrate_schema(cur: sqlite3.Cursor) -> None:
+    """幂等迁移：补列 + 清理已废弃的 Boss 表（不动 config_history）"""
+    # 老库可能缺少新增列，逐列 ALTER 补齐（不删已有数据）
+    for table, columns in (
+        ("douyin_messages", _DOUYIN_MESSAGE_MIGRATION_COLUMNS),
+        ("douyin_click_events", _DOUYIN_CLICK_MIGRATION_COLUMNS),
+    ):
+        cur.execute(f"PRAGMA table_info({table})")
+        existing = {row[1] for row in cur.fetchall()}
+        for col, col_type in columns.items():
+            if col not in existing:
+                cur.execute(f"ALTER TABLE {table} ADD COLUMN {col} {col_type}")
+                logger.info("迁移: %s 增加 %s 列", table, col)
 
-    # apply_time 时区修正（一次性）：历史记录走列默认值 CURRENT_TIMESTAMP
-    # 生成的是 UTC，前端按本地时区解析显示早 8 小时。按本机时区偏移把
-    # 历史值 +offset 修正为本地时间。user_version 标记防止重复执行。
-    ver = cur.execute("PRAGMA user_version").fetchone()[0]
-    if ver < 1:
-        offset_sec = -time.timezone if time.localtime().tm_isdst == 0 else -time.altzone
-        offset_min = int(round(offset_sec / 60))
-        if offset_min:
-            cur.execute(
-                "UPDATE applications SET apply_time = datetime(apply_time, ?)",
-                (f"+{offset_min} minutes",),
-            )
-        cur.execute("PRAGMA user_version = 1")
-        logger.info("迁移: apply_time 历史UTC时间已修正为本地时间(+%d分钟)", offset_min)
+    # 用户明确要求去掉 Boss 投递逻辑：清理旧表（幂等）
+    for table in ("applications", "daily_stats", "preflight_log"):
+        cur.execute(f"DROP TABLE IF EXISTS {table}")
 
 
 def init_db() -> None:
@@ -135,8 +174,10 @@ def init_db() -> None:
     db_path = get_db_path()
     db_path.parent.mkdir(parents=True, exist_ok=True)
     with get_cursor() as cur:
-        cur.executescript(_SCHEMA)
+        cur.executescript(_SCHEMA_TABLES)
         _migrate_schema(cur)
+        # 索引必须在迁移补列之后创建（老库可能还没有 normalized_username 等列）
+        cur.executescript(_SCHEMA_INDEXES)
     logger.info("数据库已初始化: %s", db_path)
 
 
@@ -164,93 +205,252 @@ def execute(sql: str, params: tuple = ()) -> int:
         return cur.lastrowid
 
 
-# ----------------- 业务便捷函数 -----------------
+# ----------------- 抖音点击事件 -----------------
 
 
-def record_application(
-    company_name: str,
-    job_title: str = "",
-    salary: str = "",
-    city: str = "",
-    job_score: Optional[int] = None,
-    score_reasons: Optional[list] = None,
-    status: str = "applied",
-    skip_reason: Optional[str] = None,
+def normalize_douyin_username(username: str) -> str:
+    """抖音用户名去重归一化：保留字母/数字/汉字并小写，忽略空格、标点与表情差异。
+
+    VLM 对同一用户可能返回「ming.🐰」「ming 🐰」「ming🐰」等变体，归一化后均为「ming」。
+    """
+    return "".join(ch for ch in (username or "").casefold() if ch.isalnum())
+
+
+def record_douyin_click(
+    username: str,
+    avatar_x: int,
+    avatar_y: int,
+    comment_text: str = "",
+    source: str = "comments",
+    *,
+    account: str = "",
+    video_index: int = 1,
+    intent_keyword: str = "",
+    template_name: str = "",
 ) -> int:
-    """记录一条投递/跳过事件"""
-    reasons_json = json.dumps(score_reasons, ensure_ascii=False) if score_reasons else None
-    # 显式写本地时间：列默认值 CURRENT_TIMESTAMP 生成 UTC，前端按本地
-    # 时区解析导致显示比实际早 8 小时（daily_stats 同样用本地时间保持一致）
-    apply_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    """记录一次评论区头像点击事件，返回事件 id（dry_run 不要调用）"""
+    click_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     return execute(
         """
-        INSERT INTO applications
-            (company_name, job_title, salary, city, job_score, score_reasons, status, skip_reason, apply_time)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO douyin_click_events
+            (account, username, normalized_username, avatar_x, avatar_y, comment_text,
+             source, status, click_time, video_index, intent_keyword, template_name)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'clicked', ?, ?, ?, ?)
         """,
-        (company_name, job_title, salary, city, job_score, reasons_json, status, skip_reason, apply_time),
+        (
+            account or "",
+            username,
+            normalize_douyin_username(username),
+            int(avatar_x),
+            int(avatar_y),
+            comment_text or "",
+            source,
+            click_time,
+            int(video_index),
+            intent_keyword or "",
+            template_name or "",
+        ),
     )
 
 
-def is_company_applied_recently(company_name: str, days: int = 3) -> bool:
-    """检查指定公司 N 天内是否已投递过（去重）"""
-    row = query_one(
-        """
-        SELECT 1 FROM applications
-        WHERE company_name = ?
-          AND status = 'applied'
-          AND apply_time >= datetime('now', 'localtime', ?)
-        LIMIT 1
-        """,
-        (company_name, f"-{days} days"),
-    )
-    return row is not None
-
-
-def ensure_daily_stats(date_str: Optional[str] = None) -> str:
-    """确保某日的统计行存在，返回日期字符串"""
-    if not date_str:
-        date_str = datetime.now().strftime("%Y-%m-%d")
+def update_douyin_click_result(
+    click_event_id: int,
+    status: str,
+    skip_reason: Optional[str] = None,
+    panel_username: Optional[str] = None,
+    *,
+    template_name: Optional[str] = None,
+    intent_keyword: Optional[str] = None,
+    video_index: Optional[int] = None,
+) -> None:
+    """更新点击事件结果（sent/failed/skipped），可选同步关联私信记录的面板昵称"""
+    if not click_event_id:
+        return
+    sets = ["status = ?"]
+    params: list = [status]
+    if skip_reason is not None:
+        sets.append("skip_reason = ?")
+        params.append(skip_reason)
+    if template_name is not None:
+        sets.append("template_name = ?")
+        params.append(template_name)
+    if intent_keyword is not None:
+        sets.append("intent_keyword = ?")
+        params.append(intent_keyword)
+    if video_index is not None:
+        sets.append("video_index = ?")
+        params.append(int(video_index))
+    params.append(click_event_id)
     execute(
-        """
-        INSERT OR IGNORE INTO daily_stats (date, start_time) VALUES (?, ?)
-        """,
-        (date_str, datetime.now().isoformat(timespec="seconds")),
+        f"UPDATE douyin_click_events SET {', '.join(sets)} WHERE id = ?",
+        tuple(params),
     )
-    return date_str
-
-
-def increment_daily_stat(date_str: str, column: str, delta: int = 1) -> None:
-    """安全自增 daily_stats 的某一列"""
-    allowed = {
-        "total_scanned", "total_applied", "total_skipped",
-        "blacklist_skipped", "duplicate_skipped", "low_score_skipped",
-        "salary_skipped", "headhunter_skipped", "agent_skipped", "city_skipped",
-    }
-    if column not in allowed:
-        raise ValueError(f"非法字段: {column}")
-    ensure_daily_stats(date_str)
-    with get_cursor() as cur:
-        cur.execute(
-            f"UPDATE daily_stats SET {column} = {column} + ? WHERE date = ?",
-            (delta, date_str),
+    if panel_username:
+        # 面板昵称在点击事件里没有独立列；有发送记录时同步到该记录上，
+        # 便于统计里展示会话对象与去重核对。
+        execute(
+            """
+            UPDATE douyin_messages
+            SET panel_username = ?, normalized_username = ?
+            WHERE click_event_id = ? AND (panel_username IS NULL OR panel_username = '')
+            """,
+            (panel_username, normalize_douyin_username(panel_username), click_event_id),
         )
 
 
-def get_today_stats() -> dict:
-    """获取今日统计"""
-    date_str = datetime.now().strftime("%Y-%m-%d")
-    ensure_daily_stats(date_str)
-    row = query_one("SELECT * FROM daily_stats WHERE date = ?", (date_str,))
-    return dict(row) if row else {"date": date_str}
+# ----------------- 抖音私信 -----------------
 
 
-def set_limit_reached(date_str: Optional[str] = None) -> None:
-    """标记某日已达到投递上限"""
-    if not date_str:
-        date_str = datetime.now().strftime("%Y-%m-%d")
-    ensure_daily_stats(date_str)
-    execute(
-        "UPDATE daily_stats SET limit_reached = 1 WHERE date = ?",
-        (date_str,),
+def record_douyin_message(
+    username: str,
+    message: str = "",
+    status: str = "sent",
+    *,
+    click_event_id: Optional[int] = None,
+    panel_username: Optional[str] = None,
+    normalized_username: Optional[str] = None,
+    skip_reason: Optional[str] = None,
+    source: Optional[str] = None,
+    account: str = "",
+    video_index: int = 1,
+    intent_keyword: str = "",
+    template_name: str = "",
+) -> int:
+    """记录一条抖音私信，保留旧调用签名并支持点击事件关联等可选字段"""
+    send_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    return execute(
+        """
+        INSERT INTO douyin_messages
+            (click_event_id, account, username, normalized_username, panel_username,
+             message, status, skip_reason, source, send_time,
+             video_index, intent_keyword, template_name, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            click_event_id,
+            account or "",
+            username,
+            normalized_username or normalize_douyin_username(username),
+            panel_username or "",
+            message or "",
+            status,
+            skip_reason,
+            source,
+            send_time,
+            int(video_index),
+            intent_keyword or "",
+            template_name or "",
+            send_time,
+        ),
     )
+
+
+def set_douyin_conversion(
+    click_event_id: int,
+    replied: Optional[bool] = None,
+    converted: Optional[bool] = None,
+    note: Optional[str] = None,
+) -> bool:
+    """按 click_event_id 更新私信记录的转化信息（replied/converted/note）。
+
+    同时刷新 updated_at；找不到关联消息返回 False。
+    """
+    if not click_event_id:
+        return False
+    sets = ["updated_at = ?"]
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    params: list = [now]
+    if replied is not None:
+        sets.append("replied = ?")
+        params.append(1 if replied else 0)
+    if converted is not None:
+        sets.append("converted = ?")
+        params.append(1 if converted else 0)
+    if note is not None:
+        sets.append("conversion_note = ?")
+        params.append(note)
+    params.append(click_event_id)
+    with get_cursor() as cur:
+        cur.execute(
+            f"UPDATE douyin_messages SET {', '.join(sets)} WHERE click_event_id = ?",
+            tuple(params),
+        )
+        if cur.rowcount == 0:
+            return False
+    return True
+
+
+def get_douyin_conversion_counts() -> tuple[int, int]:
+    """返回 (已回复数, 已转化数)，从私信记录的手动标记统计。"""
+    row = query_one(
+        """
+        SELECT
+            SUM(CASE WHEN replied = 1 THEN 1 ELSE 0 END) AS replied_count,
+            SUM(CASE WHEN converted = 1 THEN 1 ELSE 0 END) AS converted_count
+        FROM douyin_messages
+        WHERE status = 'sent'
+        """
+    ) or {}
+    return int(row.get("replied_count") or 0), int(row.get("converted_count") or 0)
+
+
+# VLM 对昵称的 OCR 噪音（如 zuohaozi ji198711 被读成 zuohaozi198711 /
+# zuohaoziil198711），归一化后仍不相等。用相似度阈值统一判定"同一用户"，
+# 既用于去重，也用于发送前核对会话对象，避免同人被当成不同人反复点击/拦截。
+DOUYIN_NAME_SIMILARITY = 0.75
+
+
+def douyin_usernames_match(a: str, b: str) -> bool:
+    """判断两个抖音昵称是否指向同一用户（容忍 VLM 的 OCR 噪音变体）。
+
+    归一化相等直接命中；否则用 SequenceMatcher 相似度，阈值 0.75。
+    实测：噪音变体 ~0.93，真正不同用户 0~0.29，区分度足够。
+    """
+    na, nb = normalize_douyin_username(a), normalize_douyin_username(b)
+    if not na or not nb:
+        return False
+    if na == nb:
+        return True
+    # 长度相差过大不可能是同一昵称的噪音变体，先排除避免短名误匹配长名
+    if abs(len(na) - len(nb)) > max(2, int(max(len(na), len(nb)) * 0.25)):
+        return False
+    from difflib import SequenceMatcher
+    return SequenceMatcher(None, na, nb).ratio() >= DOUYIN_NAME_SIMILARITY
+
+
+def is_douyin_user_messaged_recently(
+    username: str, days: int = 30, account: Optional[str] = None,
+) -> bool:
+    """检查用户 N 天内是否已私信过（按账号隔离，模糊匹配容忍昵称变体）。
+
+    传入 account 时只查该账号的发送记录，因此不同账号之间可以重复触达同一用户；
+    account 为空时查全表，兼容历史调用口径。
+    """
+    if not normalize_douyin_username(username):
+        return False
+    sql = """
+        SELECT username FROM douyin_messages
+        WHERE status = 'sent'
+          AND send_time >= datetime('now', 'localtime', ?)
+    """
+    params: list = [f"-{days} days"]
+    if account:
+        sql += " AND account = ?"
+        params.append(account)
+    rows = query_all(sql, tuple(params))
+    return any(douyin_usernames_match(r.get("username", ""), username) for r in rows)
+
+
+def get_douyin_today_count(account: Optional[str] = None) -> int:
+    """获取今日已发送私信数（本地日期）；传入 account 时只统计该账号"""
+    sql = """
+        SELECT COUNT(*) AS n FROM douyin_messages
+        WHERE status = 'sent'
+          AND date(send_time) = date('now', 'localtime')
+    """
+    params: tuple = ()
+    if account:
+        sql += " AND account = ?"
+        params = (account,)
+    row = query_one(sql, params)
+    return int(row["n"]) if row else 0

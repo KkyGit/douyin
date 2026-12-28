@@ -1,4 +1,4 @@
-# Boss 直聘自动投递 - 后端运行依赖
+# 抖音评论私信自动化 - 后端运行依赖
 # Python 3.10+（FastAPI 0.129+ 最低要求 3.10）
 
 # Web 框架（FastAPI 0.128+ 完全移除 Pydantic v1 支持，必须用 Pydantic v2 语法）
@@ -12,13 +12,25 @@ pyyaml==6.0.2
 # HTTP 客户端（VLM 远程 API 调用）
 requests==2.32.3
 
+# 桌面窗口（app_main.py 入口，打包成单一 App 必需）
+pywebview==6.2.1
+
 # 浏览器与系统操作
 pyautogui==0.9.54          # 鼠标键盘自动化（依赖 Pillow/pygetwindow/pymsgbox）
-psutil==6.1.1              # 进程检测（Edge 是否运行）
-pywin32==308               # win32gui 窗口标题检测
+psutil==6.1.1              # 进程检测（桌面应用窗口）
 
-# 视觉识别（模板匹配降级模式）
+# 平台相关的系统交互（app/core/platform.py 按平台自动选择后端）
+# Windows：窗口枚举/前置/地址栏 UIAutomation 用 pywin32
+pywin32==308 ; sys_platform == "win32"
+# macOS：Quartz 提供 CGEvent(鼠标)/CGWindowList(窗口)/CGDisplay(截图)，
+#        Cocoa 提供 NSBitmapImageRep(CGImage→PIL)，Foundation 提供 NSData
+pyobjc-framework-Quartz==11.0 ; sys_platform == "darwin"
+pyobjc-framework-Cocoa==11.0 ; sys_platform == "darwin"
+
+# 视觉识别与像素状态分类
 opencv-python==4.10.0.84
 Pillow==11.0.0             # 与 pyautogui/opencv 共存无冲突
+numpy>=1.24                # 抖音像素状态分类/确定性定位（向量化）
+scipy>=1.10                # 抖音像素检测连通域标记（ndimage.label）
 
 # SSE 推送依赖 uvicorn 内置 StreamingResponse，无需额外包

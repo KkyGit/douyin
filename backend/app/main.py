@@ -5,16 +5,10 @@
 - 启动时初始化数据库与日志
 """
 # ===== DPI Awareness（uvicorn --reload 子进程会重新导入本模块）=====
+# 由平台层统一处理：Windows 设置 DPI-aware，macOS 为 no-op。
 try:
-    import ctypes
-
-    try:
-        ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
-    except Exception:
-        try:
-            ctypes.windll.shcore.SetProcessDpiAwareness(2)
-        except Exception:
-            ctypes.windll.user32.SetProcessDPIAware()
+    from app.core.platform import set_dpi_awareness as _set_dpi_awareness
+    _set_dpi_awareness()
 except Exception:
     pass
 
@@ -65,17 +59,17 @@ APP_VERSION = _load_app_version()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    logger.info("Boss直聘自动投递服务启动中...")
+    logger.info("抖音评论私信自动化服务启动中...")
     init_db()
     logger.info("数据库初始化完成")
     yield
-    logger.info("Boss直聘自动投递服务关闭")
+    logger.info("抖音评论私信自动化服务关闭")
 
 
 app = FastAPI(
-    title="Boss直聘自动投递",
+    title="抖音评论私信自动化",
     version=APP_VERSION,
-    description="本地 Web 服务 + VLM 视觉理解 + Python 自动化投递",
+    description="本地 Web 服务 + VLM 视觉理解 + 抖音评论区自动私信",
     lifespan=lifespan,
 )
 
@@ -121,7 +115,7 @@ else:
     @app.get("/", include_in_schema=False)
     async def root() -> dict:
         return {
-            "message": "Boss直聘自动投递 API",
+            "message": "抖音评论私信自动化 API",
             "docs": "/docs",
             "frontend": "未构建（开发模式请访问前端 dev server）",
         }

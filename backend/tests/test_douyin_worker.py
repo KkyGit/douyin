@@ -1,0 +1,1759 @@
+# -*- coding: utf-8 -*-
+"""抖音私信 Worker 状态机测试（无 GUI 依赖）
+
+用 fake VLM / Browser / Action 驱动状态机，验证：
+- feed→comments→profile→dm 的状态分发与点击链路
+- 去重（已私信用户跳过）
+- 每日上限停止
+- dry_run 走同一流程但不写数据库
+- status() 字段结构与前端兼容
+"""
+import sys
+import tempfile
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import app.core.douyin_worker as dw
+from app.core.douyin_worker import DouyinWorker
+
+
+@pytest.fixture(autouse=True)
+def _no_real_db(monkeypatch):
+    """默认隔离数据库写入；需要断言 DB 调用的用例覆盖即可"""
+    monkeypatch.setattr(dw, "record_douyin_click", lambda *a, **k: 1)
+    monkeypatch.setattr(dw, "update_douyin_click_result", lambda *a, **k: None)
+    monkeypatch.setattr(dw, "record_douyin_message", lambda *a, **k: 1)
+    monkeypatch.setattr(dw, "is_douyin_user_messaged_recently", lambda name, days, *a, **k: False)
+    monkeypatch.setattr(dw, "get_douyin_today_count", lambda *a, **k: 0)
+
+
+def make_worker(dry_run=False, state_seq=None, sent=None, today_count=0,
+                disable_profile_filter=True):
+    """构造 DouyinWorker + 注入 fakes"""
+    vlm = MagicMock()
+    vlm.mode = "ollama"
+    browser = MagicMock()
+    browser.find_douyin_window.return_value = 1
+    browser.bring_douyin_to_front.return_value = True
+    browser.take_douyin_screenshot.return_value = "/tmp/dy.png"
+    browser.get_douyin_window_rect.return_value = (0, 0, 1000, 800)
+    browser.douyin_screenshot_to_screen.side_effect = lambda x, y: (x, y)
+
+    # 状态序列：每次 detect 调用返回一个状态
+    if state_seq is None:
+        state_seq = ["feed", "comments", "profile", "dm", "comments"]
+    states = list(state_seq)
+    vlm.detect_douyin_state.side_effect = lambda shot: {"state": states.pop(0) if states else "comments", "username": "koi"}
+    vlm.find_douyin_element.side_effect = [
+        {"found": True, "center": [900, 300]},   # 评论图标
+        {"found": True, "center": [950, 200]},   # 私信按钮
+        {"found": True, "center": [950, 700]},   # 输入框
+        {"found": True, "center": [980, 700]},   # 发送按钮
+    ]
+    vlm.recognize_douyin_comments.return_value = {
+        "comments": [
+            {"username": "koi", "avatar_center": [880, 150]},
+            {"username": "alice", "avatar_center": [880, 300]},
+        ]
+    }
+
+    w = DouyinWorker(vlm=vlm, browser=browser, dry_run=dry_run, max_iterations=10, message="你好")
+    # 旧测试验证的是单视频状态机；自动切视频和意向筛选由专项测试显式开启
+    w.users_per_video = 0
+    w._stats["users_per_video"] = 0
+    w.intent_keywords = []
+    w.exclude_intent_keywords = []
+    # 旧状态机用例从当前视频流开始；默认搜索关键词由专项测试验证
+    w.search_keyword = ""
+    # 周期节奏测试会真实等待 30~40s，其余状态机用例默认关闭；专项测试显式开启
+    w.cycle_enabled = False
+    # 旧状态机用例不启用主页身份筛选；专项测试显式打开对应开关
+    if disable_profile_filter:
+        for key in list(w.profile_filter):
+            if key.endswith("_enabled"):
+                w.profile_filter[key] = False
+    w.action = MagicMock()
+    w.action.stats.return_value = {"click_count": 0}
+    w.action.type_chinese.return_value = True
+    w.action.click.return_value = True
+    # GUI-free: 不真正裁剪图片，返回占位路径 + 零偏移
+    w._crop = lambda shot, ratio: ("/tmp/region.png", 0, 0)
+
+    _sent = sent if sent is not None else set()
+    w.config["wait"] = {k: 0 for k in w.config["wait"]}
+    w.wait = w.config["wait"]
+    return w, vlm, browser, _sent
+
+
+def test_state_dispatch_feed_to_dm(monkeypatch):
+    """feed→comments→profile→dm 各状态触发正确点击与输入"""
+    w, vlm, browser, sent = make_worker(
+        state_seq=["feed", "comments", "profile", "dm"]
+    )
+    clicks = []
+    messages = []
+    results = []
+    monkeypatch.setattr(
+        dw, "record_douyin_click",
+        lambda *a, **k: clicks.append(a) or len(clicks),
+    )
+    monkeypatch.setattr(
+        dw, "record_douyin_message",
+        lambda *a, **k: messages.append((a, k)) or 1,
+    )
+    monkeypatch.setattr(
+        dw, "update_douyin_click_result",
+        lambda *a, **k: results.append((a, k)),
+    )
+
+    w._run()
+
+    assert w._stats["sent_count"] == 1
+    assert w._stats["clicked_count"] >= 1
+    assert w._stats["unique_users"] >= 1
+    assert "koi" in [d["username"] for d in w._decisions]
+    assert w._decisions[-1]["status"] == "sent"
+    # 至少点击了：评论图标、头像、私信按钮、输入框、发送按钮
+    assert w.action.click.call_count >= 5
+    assert w.action.type_chinese.call_args[0][0] == "你好"
+    # 头像点击有落库，发送记录关联该事件并标记 sent
+    assert clicks and clicks[0][0] == "koi"
+    assert messages and messages[0][1]["click_event_id"] == 1
+    assert messages[0][1]["panel_username"] is not None
+    assert messages[0][1]["normalized_username"] == "koi"
+    assert any(call[0][1] == "sent" for call in results)
+
+
+def test_dedup_skips_recent_user(monkeypatch):
+    """数据库命中的去重用户跳过，不发送"""
+    w, vlm, browser, sent = make_worker(
+        state_seq=["comments", "comments"]
+    )
+    monkeypatch.setattr(dw, "is_douyin_user_messaged_recently", lambda name, days, *a, **k: name == "koi")
+    clicks = []
+    results = []
+    monkeypatch.setattr(dw, "record_douyin_click", lambda *a, **k: clicks.append(a) or 1)
+    monkeypatch.setattr(
+        dw, "update_douyin_click_result",
+        lambda *a, **k: results.append((a, k)),
+    )
+
+    # 只跑一轮 comments 分发
+    w._run_real_iteration(1)
+    # koi 被去重，alice 可发 → 点的是第二个头像坐标（含 ±3px jitter）
+    clicked = [c.args for c in w.action.click.call_args_list]
+    assert any(c and abs(c[0] - 880) <= 6 and abs(c[1] - 300) <= 6 for c in clicked), clicked
+    # 且没有点到第一个（koi）头像
+    assert not any(c and abs(c[0] - 880) <= 6 and abs(c[1] - 150) <= 6 for c in clicked), clicked
+    # 重复用户落一条 skipped 事件（不点击、不计入 clicked_count）
+    assert any(c[0] == "koi" for c in clicks), clicks
+    assert any(r[0][1] == "skipped" and "重复" in (r[1].get("skip_reason") or "")
+               for r in results), results
+    assert w._stats["duplicate_skipped"] >= 1
+    assert w._stats["clicked_count"] == 1
+
+
+def test_daily_limit_stops_before_loop(monkeypatch):
+    """今日已达上限时不进入循环"""
+    w, vlm, browser, sent = make_worker()
+    monkeypatch.setattr(dw, "get_douyin_today_count", lambda *a, **k: 999)
+    w._run()
+    assert w._stats["sent_count"] == 0
+    assert "上限" in w._current_step
+
+
+def test_dry_run_no_db_write(monkeypatch):
+    """dry_run 不写数据库（点击Event/结果更新/私信记录均不调用）"""
+    called = []
+    for name in ("record_douyin_click", "update_douyin_click_result", "record_douyin_message"):
+        monkeypatch.setattr(
+            dw, name,
+            lambda *a, _name=name, **k: called.append((_name, a)),
+        )
+    w, *_ = make_worker(dry_run=True)
+    w.max_iterations = 10
+    w._run()
+    assert called == []
+    assert w._stats["sent_count"] > 0
+    assert "clicked_count" in w._stats
+
+
+def test_status_shape_compatible():
+    """status() 含前端所需字段"""
+    w, *_ = make_worker()
+    s = w.status()
+    for key in ("state", "dry_run", "stats", "last_decisions", "action_stats",
+                "vlm_mode", "stop_requested", "current_plan", "platform"):
+        assert key in s, f"missing {key}"
+    assert s["platform"] == "douyin"
+    for key in (
+        "clicked_count", "sent_count", "scanned_count", "duplicate_skipped",
+        "mismatch_skipped", "failed_skipped", "no_position_skipped",
+        "total_skipped", "unique_users", "total_applied",
+    ):
+        assert key in s["stats"], f"missing stat: {key}"
+    # 决策/计划改为 Douyin 语义，不再出现 company/title
+    w._set_plan(["koi"])
+    plan = w.status()["current_plan"][0]
+    assert {"username", "message", "status", "reason"} <= set(plan)
+    assert "company" not in plan and "title" not in plan
+    w._add_decision("koi", "applied")
+    for d in w.status()["last_decisions"]:
+        assert {"username", "message", "status", "reason"} <= set(d)
+        assert "company" not in d and "title" not in d
+
+
+def test_detect_profile_dm_button_from_image():
+    """个人主页右上角灰色「私信」按钮走确定性检测（取最右侧候选），不再依赖 VLM 坐标"""
+    from PIL import Image, ImageDraw
+
+    img = Image.new("RGB", (3024, 1898), (28, 33, 46))
+    draw = ImageDraw.Draw(img)
+    # 左侧红色「关注」+ 右侧灰色「私信」
+    draw.rounded_rectangle((2522, 316, 2771, 381), radius=33, fill=(234, 68, 90))
+    draw.rounded_rectangle((2788, 316, 2963, 381), radius=33, fill=(109, 111, 117))
+    td = tempfile.TemporaryDirectory()
+    path = Path(td.name) / "profile.png"
+    img.save(path)
+
+    w, vlm, _browser, _sent = make_worker()
+    assert w._detect_profile_dm_button(str(path)) == (2875, 348)
+
+    # 点击链路使用检测坐标，且不调用 VLM find_douyin_element
+    calls_before = vlm.find_douyin_element.call_count
+    w._pending_user = "koi"
+    w._after_send = False
+    w._action_on_profile(str(path), "koi")
+    cx, cy = w.action.click.call_args[0][:2]
+    assert abs(cx - 2875) <= 6 and abs(cy - 348) <= 6
+    assert vlm.find_douyin_element.call_count == calls_before
+
+
+def test_dm_send_then_close_and_return_comments(monkeypatch):
+    """dm 面板：确定性定位输入条/发送按钮 → 发送后不重复发；再关闭面板 → 主页返回箭头回评论区"""
+    from PIL import Image, ImageDraw
+
+    img = Image.new("RGB", (3024, 1898), (37, 38, 49))
+    draw = ImageDraw.Draw(img)
+    # 底部灰色输入条 + 暗红发送按钮
+    draw.rounded_rectangle((2345, 1760, 2960, 1848), radius=40, fill=(70, 71, 80))
+    draw.ellipse((2883, 1775, 2936, 1828), fill=(119, 70, 83))
+    # 面板右上角关闭 X
+    draw.line((2940, 156, 2960, 176), fill=(150, 150, 150), width=4)
+    draw.line((2940, 176, 2960, 156), fill=(150, 150, 150), width=4)
+    # 左上角返回箭头 <
+    draw.line((222, 42, 206, 56), fill=(150, 150, 150), width=4)
+    draw.line((206, 56, 222, 70), fill=(150, 150, 150), width=4)
+    td = tempfile.TemporaryDirectory()
+    dm_path = Path(td.name) / "dm.png"
+    img.save(dm_path)
+
+    # 关闭私信面板后的个人主页（只有私信按钮 + 返回箭头，没有输入条）
+    prof = Image.new("RGB", (3024, 1898), (28, 33, 46))
+    pdraw = ImageDraw.Draw(prof)
+    pdraw.rounded_rectangle((2522, 316, 2771, 381), radius=33, fill=(234, 68, 90))
+    pdraw.rounded_rectangle((2788, 316, 2963, 381), radius=33, fill=(109, 111, 117))
+    pdraw.line((222, 42, 206, 56), fill=(150, 150, 150), width=4)
+    pdraw.line((206, 56, 222, 70), fill=(150, 150, 150), width=4)
+    profile_path = Path(td.name) / "profile.png"
+    prof.save(profile_path)
+
+    recorded = []
+    monkeypatch.setattr(dw, "is_douyin_user_messaged_recently", lambda name, days, *a, **k: False)
+    monkeypatch.setattr(dw, "record_douyin_message", lambda *a, **k: recorded.append(a) or 1)
+
+    w, vlm, browser, _sent = make_worker(state_seq=["dm", "dm", "profile"])
+    browser.take_douyin_screenshot.side_effect = [
+        str(dm_path), str(dm_path), str(profile_path),
+    ]
+    w._pending_user = "koi"
+
+    # 第 1 轮：dm 且未发送 → 点输入条 + 发送按钮，不调用 VLM
+    w._run_real_iteration(1)
+    assert w._after_send is True
+    assert len(recorded) == 1 and recorded[0][0] == "koi"
+    assert vlm.find_douyin_element.call_count == 0
+    clicks = [c.args[:2] for c in w.action.click.call_args_list]
+    assert any(abs(x - 2482) <= 6 and abs(y - 1801) <= 6 for x, y in clicks), clicks  # 输入条
+    assert any(abs(x - 2909) <= 6 and abs(y - 1801) <= 6 for x, y in clicks), clicks  # 发送按钮
+
+    # 第 2 轮：dm 且已发送 → 只关闭面板，不重复发送
+    clicks_before = w.action.click.call_count
+    w._run_real_iteration(2)
+    assert len(recorded) == 1
+    new_clicks = [c.args[:2] for c in w.action.click.call_args_list[clicks_before:]]
+    assert any(abs(x - 2950) <= 6 and abs(y - 167) <= 6 for x, y in new_clicks), new_clicks  # 关闭 X
+    assert w._after_send is True
+
+    # 第 3 轮：profile 且已发送 → 点返回箭头回评论区并清理状态
+    clicks_before = w.action.click.call_count
+    w._run_real_iteration(3)
+    new_clicks = [c.args[:2] for c in w.action.click.call_args_list[clicks_before:]]
+    assert any(abs(x - 215) <= 6 and abs(y - 55) <= 6 for x, y in new_clicks), new_clicks  # 返回箭头
+    assert w._after_send is False and w._pending_user == ""
+    assert vlm.find_douyin_element.call_count == 0
+
+
+def test_dm_inbox_opens_first_conversation(monkeypatch):
+    """新会话点私信后打开「消息」列表：点第一行会话；VLM 误判 other 时也按 dm 兜底处理"""
+    from PIL import Image, ImageDraw
+
+    img = Image.new("RGB", (3024, 1898), (37, 38, 49))
+    draw = ImageDraw.Draw(img)
+    # 面板上方灰色「搜索」条
+    draw.rounded_rectangle((2346, 244, 2884, 306), radius=30, fill=(70, 71, 80))
+    td = tempfile.TemporaryDirectory()
+    path = Path(td.name) / "inbox.png"
+    img.save(path)
+
+    w, vlm, browser, _sent = make_worker(state_seq=["dm", "other"])
+    browser.take_douyin_screenshot.return_value = str(path)
+    w._pending_user = "ming"
+    monkeypatch.setattr(dw, "record_douyin_message", lambda *a, **k: 1)
+
+    # 第 1 轮：dm 但无输入条 → 消息列表 → 点第一行会话（不写发送记录）
+    w._run_real_iteration(1)
+    clicks = [c.args[:2] for c in w.action.click.call_args_list]
+    assert any(abs(x - 2615) <= 6 and abs(y - 400) <= 6 for x, y in clicks), clicks
+    assert w._stats["sent_count"] == 0
+
+    # 第 2 轮：VLM 误判 other → 确定性检测到消息列表 → 仍点第一行会话，而不是按 Esc
+    clicks_before = w.action.click.call_count
+    w._run_real_iteration(2)
+    new_clicks = [c.args[:2] for c in w.action.click.call_args_list[clicks_before:]]
+    assert any(abs(x - 2615) <= 6 and abs(y - 400) <= 6 for x, y in new_clicks), new_clicks
+    w.action.press_key.assert_not_called()
+    assert vlm.find_douyin_element.call_count == 0
+
+
+def test_pixel_classifier_states_and_skip_vlm(monkeypatch):
+    """像素状态分类：comments/profile/dm/dm_inbox 直接命中，跳过 VLM 状态识别；视频画面回退 VLM"""
+    from PIL import Image, ImageDraw
+
+    td = tempfile.TemporaryDirectory()
+
+    # 评论区：暗色右侧面板 + 「评论」tab 红色下划线 + 头像列
+    comments = Image.new("RGB", (3024, 1898), (28, 28, 40))
+    draw = ImageDraw.Draw(comments)
+    draw.rectangle((2186, 206, 2243, 208), fill=(254, 44, 85))
+    for cy in (396, 691, 983):
+        draw.ellipse((2195, cy - 43, 2281, cy + 43), fill=(120, 120, 120))
+    c_path = Path(td.name) / "comments.png"
+    comments.save(c_path)
+
+    # 个人主页：右上灰色私信按钮 + 左上返回箭头
+    profile = Image.new("RGB", (3024, 1898), (28, 33, 46))
+    pdraw = ImageDraw.Draw(profile)
+    pdraw.rounded_rectangle((2522, 316, 2771, 381), radius=33, fill=(234, 68, 90))
+    pdraw.rounded_rectangle((2788, 316, 2963, 381), radius=33, fill=(109, 111, 117))
+    pdraw.line((222, 42, 206, 56), fill=(150, 150, 150), width=4)
+    pdraw.line((206, 56, 222, 70), fill=(150, 150, 150), width=4)
+    p_path = Path(td.name) / "profile.png"
+    profile.save(p_path)
+
+    # 私信聊天面板：底部灰色输入条 + 红色发送按钮
+    dm = Image.new("RGB", (3024, 1898), (37, 38, 49))
+    ddraw = ImageDraw.Draw(dm)
+    ddraw.rounded_rectangle((2345, 1760, 2960, 1848), radius=40, fill=(70, 71, 80))
+    ddraw.ellipse((2883, 1775, 2936, 1828), fill=(119, 70, 83))
+    dm_path = Path(td.name) / "dm.png"
+    dm.save(dm_path)
+
+    # 消息列表：上方灰色搜索条
+    inbox = Image.new("RGB", (3024, 1898), (37, 38, 49))
+    idraw = ImageDraw.Draw(inbox)
+    idraw.rounded_rectangle((2346, 244, 2884, 306), radius=30, fill=(70, 71, 80))
+    i_path = Path(td.name) / "inbox.png"
+    inbox.save(i_path)
+
+    # 视频流画面（右侧亮色视频，无暗面板/无红线）→ 未命中，交回 VLM
+    feed = Image.new("RGB", (3024, 1898), (150, 170, 200))
+    f_path = Path(td.name) / "feed.png"
+    feed.save(f_path)
+
+    w, vlm, browser, _sent = make_worker(state_seq=["feed", "comments"])
+    # 本用例用真实裁剪图验证头像列像素检测（VLM 返回 0~1000 归一化坐标）
+    w._crop = lambda shot, ratio: DouyinWorker._crop(w, shot, ratio)
+    vlm.recognize_douyin_comments.return_value = {
+        "comments": [
+            {"username": "clipped", "avatar_center": [130, 80]},  # 顶部被裁掉、头像列检测不到 → 应跳过
+            {"username": "koi", "avatar_center": [130, 209]},     # ≈ y=396
+            {"username": "alice", "avatar_center": [130, 364]},   # ≈ y=691
+        ]
+    }
+    assert w._classify_pixel_state(str(c_path)) == "comments"
+    assert w._classify_pixel_state(str(p_path)) == "profile"
+    assert w._classify_pixel_state(str(dm_path)) == "dm"
+    assert w._classify_pixel_state(str(i_path)) == "dm_inbox"
+    assert w._classify_pixel_state(str(f_path)) is None
+    assert w._classify_pixel_state("/tmp/not_exist_dy.png") is None
+
+    # comments 状态用像素分类 → 识别评论用户，但不调用 VLM 状态识别
+    monkeypatch.setattr(dw, "is_douyin_user_messaged_recently", lambda name, days, *a, **k: False)
+    monkeypatch.setattr(dw, "record_douyin_message", lambda *a, **k: 1)
+    browser.take_douyin_screenshot.return_value = str(c_path)
+    w._run_real_iteration(1)
+    assert vlm.detect_douyin_state.call_count == 0
+    assert vlm.recognize_douyin_comments.call_count >= 1
+    clicks = [c.args[:2] for c in w.action.click.call_args_list]
+    assert any(abs(x - 2240) <= 8 and abs(y - 396) <= 8 for x, y in clicks), clicks
+    assert w._pending_user == "koi"
+
+    # 视频流画面像素未命中 → 回退 VLM
+    browser.take_douyin_screenshot.return_value = str(f_path)
+    w._run_real_iteration(2)
+    assert vlm.detect_douyin_state.call_count == 1
+
+
+def test_dm_send_aborts_when_recipient_mismatch(monkeypatch):
+    """发送前面板昵称与目标不一致时放弃发送、不写库、不输入消息"""
+    from PIL import Image, ImageDraw
+
+    img = Image.new("RGB", (3024, 1898), (37, 38, 49))
+    draw = ImageDraw.Draw(img)
+    draw.rounded_rectangle((2345, 1760, 2960, 1848), radius=40, fill=(70, 71, 80))
+    draw.ellipse((2883, 1775, 2936, 1828), fill=(119, 70, 83))
+    td = tempfile.TemporaryDirectory()
+    path = Path(td.name) / "dm.png"
+    img.save(path)
+
+    recorded = []
+    results = []
+    monkeypatch.setattr(dw, "record_douyin_message", lambda *a, **k: recorded.append(a) or 1)
+    monkeypatch.setattr(
+        dw, "update_douyin_click_result",
+        lambda *a, **k: results.append((a, k)),
+    )
+
+    w, vlm, browser, _sent = make_worker(state_seq=["dm"])
+    browser.take_douyin_screenshot.return_value = str(path)
+    w._pending_user = "target_user"
+    w._from_inbox = True  # 只有从消息列表点进来的会话才校验
+    w._current_click_event_id = 77  # 模拟本轮点击过头像
+    # 面板实际是「另一个人」：校验必须拦截
+    verify_calls = []
+    def fake_detect(shot):
+        verify_calls.append(shot)
+        return {"state": "dm", "username": "另一个人"}
+    vlm.detect_douyin_state.side_effect = fake_detect
+
+    w._run_real_iteration(1)
+
+    assert recorded == []
+    w.action.type_chinese.assert_not_called()
+    assert verify_calls, "发送前应读一次面板昵称校验"
+    assert w._stats["failed_skipped"] >= 1
+    assert w._stats["mismatch_skipped"] >= 1
+    assert any("会话对象不匹配" in (d.get("reason") or "") for d in w._decisions), w._decisions
+    assert any(call[0] == (77, "failed") for call in results), results
+    # 目标用户进入去重集合，避免本轮反复点进错误会话
+    from app.models.database import normalize_douyin_username
+    assert normalize_douyin_username("target_user") in w._processed_users
+
+
+def test_dm_send_proceeds_when_recipient_matches_or_unknown(monkeypatch):
+    """昵称一致或识别失败时均正常发送（不误拦截）"""
+    from PIL import Image, ImageDraw
+
+    img = Image.new("RGB", (3024, 1898), (37, 38, 49))
+    draw = ImageDraw.Draw(img)
+    draw.rounded_rectangle((2345, 1760, 2960, 1848), radius=40, fill=(70, 71, 80))
+    draw.ellipse((2883, 1775, 2936, 1828), fill=(119, 70, 83))
+    td = tempfile.TemporaryDirectory()
+    path = Path(td.name) / "dm.png"
+    img.save(path)
+
+    cases = (
+        ("ming", {"state": "dm", "username": "ming.🐰"}),        # 归一化后一致
+        ("zuohaozi198711", {"state": "dm", "username": "zuohaoziji198711"}),  # OCR 噪音变体 → 模糊匹配放行
+        ("ming", {"state": "dm", "username": ""}),                # 未识别到 → 放行
+        ("ming", {"state": "dm", "error": "timeout"}),            # 识别失败 → 放行
+    )
+    for target, result in cases:
+        monkeypatch.setattr(dw, "record_douyin_message", lambda *a, **k: 1)
+        w, vlm, browser, _sent = make_worker(state_seq=["dm"])
+        browser.take_douyin_screenshot.return_value = str(path)
+        w._pending_user = target
+        w._from_inbox = True
+        vlm.detect_douyin_state.side_effect = lambda shot, r=result: dict(r)
+        w._run_real_iteration(1)
+        assert w._after_send is True, f"应正常发送: target={target}, panel={result}"
+        w.action.type_chinese.assert_called_once()
+
+
+def test_username_variants_dedup(monkeypatch):
+    """VLM 对同一用户返回不同变体（ming.🐰 / ming 🐰 / ming🐰）时，去重仍应命中并跳过"""
+    from app.models.database import normalize_douyin_username
+
+    assert normalize_douyin_username("ming.🐰") == "ming"
+    assert normalize_douyin_username("ming 🐰") == "ming"
+    assert normalize_douyin_username("ming🐰") == "ming"
+    assert normalize_douyin_username("奶片爱吃奶片") == "奶片爱吃奶片"
+    assert normalize_douyin_username("") == ""
+
+    w, vlm, _browser, _sent = make_worker(state_seq=["comments", "comments"])
+    monkeypatch.setattr(dw, "record_douyin_message", lambda *a, **k: 1)
+    monkeypatch.setattr(dw, "get_douyin_today_count", lambda *a, **k: 0)
+
+    # 1) 数据库去重：首个候选（变体名）已私信过 → 跳过，点第二个候选头像
+    monkeypatch.setattr(
+        dw, "is_douyin_user_messaged_recently",
+        lambda name, days, *a, **k: normalize_douyin_username(name) == "ming",
+    )
+    vlm.recognize_douyin_comments.return_value = {
+        "comments": [
+            {"username": "ming.🐰", "avatar_center": [880, 150]},
+            {"username": "alice", "avatar_center": [880, 300]},
+        ]
+    }
+    w._run_real_iteration(1)
+    clicked = [c.args for c in w.action.click.call_args_list]
+    assert any(c and abs(c[0] - 880) <= 6 and abs(c[1] - 300) <= 6 for c in clicked), clicked
+    assert not any(c and abs(c[0] - 880) <= 6 and abs(c[1] - 150) <= 6 for c in clicked), clicked
+
+    # 2) 内存集合去重：已发过 "ming.🐰"，本屏识别到 "ming🐰" 时也应跳过，点 alice
+    w._processed_users.clear()
+    w._processed_users.add(normalize_douyin_username("ming.🐰"))
+    monkeypatch.setattr(dw, "is_douyin_user_messaged_recently", lambda name, days, *a, **k: False)
+    vlm.recognize_douyin_comments.return_value = {
+        "comments": [
+            {"username": "ming🐰", "avatar_center": [880, 150]},
+            {"username": "alice", "avatar_center": [880, 300]},
+        ]
+    }
+    w.action.click.reset_mock()
+    w._run_real_iteration(2)
+    clicked = [c.args for c in w.action.click.call_args_list]
+    assert any(c and abs(c[0] - 880) <= 6 and abs(c[1] - 300) <= 6 for c in clicked), clicked
+    assert not any(c and abs(c[0] - 880) <= 6 and abs(c[1] - 150) <= 6 for c in clicked), clicked
+
+
+def test_douyin_usernames_match_fuzzy():
+    """昵称模糊匹配：容忍 OCR 噪音变体，同时能区分真正不同的用户"""
+    from app.models.database import douyin_usernames_match
+
+    # 同一用户的 OCR 噪音变体 → 匹配
+    assert douyin_usernames_match("zuohaozi198711", "zuohaoziji198711") is True
+    assert douyin_usernames_match("zuohaoziil198711", "zuohaoziji198711") is True
+    assert douyin_usernames_match("zuohaozi ji198711", "zuohaoziji198711") is True
+    assert douyin_usernames_match("ming.🐰", "ming🐰") is True
+    assert douyin_usernames_match("调味料🎂", "调味料🧂") is True
+
+    # 真正不同的用户 → 不匹配
+    assert douyin_usernames_match("无夕梦", "蹲后续（魔女嘉莉") is False
+    assert douyin_usernames_match("别来无恙", "无夕梦") is False
+    assert douyin_usernames_match("消消痛", "玩摄影的昊先生") is False
+
+    # 空名 → 不匹配（避免空串误命中）
+    assert douyin_usernames_match("", "ming") is False
+
+
+def test_comments_recognition_cache(monkeypatch):
+    """返回评论区同屏时命中缓存，跳过 VLM 识别；滚动后缓存失效重新识别"""
+    from PIL import Image, ImageDraw
+
+    td = tempfile.TemporaryDirectory()
+    img = Image.new("RGB", (3024, 1898), (28, 28, 40))
+    draw = ImageDraw.Draw(img)
+    draw.rectangle((2186, 206, 2243, 208), fill=(254, 44, 85))
+    for cy in (396, 691, 983):
+        draw.ellipse((2195, cy - 43, 2281, cy + 43), fill=(120, 120, 120))
+    path = Path(td.name) / "comments.png"
+    img.save(path)
+
+    w, vlm, browser, _sent = make_worker(state_seq=["comments", "comments"])
+
+    def fake_crop(shot, ratio):
+        return DouyinWorker._crop(w, shot, ratio)
+    w._crop = fake_crop
+    vlm.recognize_douyin_comments.side_effect = [
+        {"comments": [
+            {"username": "koi", "avatar_center": [130, 209]},
+            {"username": "alice", "avatar_center": [130, 364]},
+        ]},
+        {"comments": [{"username": "should_not_be_used", "avatar_center": [130, 209]}]},
+    ]
+
+    w._pending_user = ""
+    w._after_send = False
+    calls_before = vlm.recognize_douyin_comments.call_count
+    w._action_pick_commenter(str(path))
+    assert vlm.recognize_douyin_comments.call_count == calls_before + 1
+    assert w._pending_user == "koi"
+
+    # 同屏再次识别：命中缓存，不再调用 VLM
+    w._pending_user = ""
+    w._processed_users.clear()
+    w._action_pick_commenter(str(path))
+    assert vlm.recognize_douyin_comments.call_count == calls_before + 1, "同屏应跳过 VLM"
+    assert w._pending_user == "koi"
+
+    # 滚动后缓存失效：重新调用 VLM
+    w._pending_user = ""
+    w._processed_users.clear()
+    w._comments_cache = None
+    w._action_pick_commenter(str(path))
+    assert vlm.recognize_douyin_comments.call_count == calls_before + 2, "缓存清除后应重新识别"
+
+
+def test_dm_inbox_waits_for_settle(monkeypatch):
+    """消息列表异步加载：等 inbox_settle 秒后再点第一行（避免误点旧会话）"""
+    from PIL import Image, ImageDraw
+    import time as real_time
+
+    img = Image.new("RGB", (3024, 1898), (37, 38, 49))
+    draw = ImageDraw.Draw(img)
+    draw.rounded_rectangle((2346, 244, 2884, 306), radius=30, fill=(70, 71, 80))
+    td = tempfile.TemporaryDirectory()
+    path = Path(td.name) / "inbox.png"
+    img.save(path)
+
+    w, vlm, browser, _sent = make_worker(state_seq=["dm"])
+    browser.take_douyin_screenshot.return_value = str(path)
+    w._pending_user = "target"
+    w.wait["inbox_settle"] = 1.2
+    monkeypatch.setattr(dw, "record_douyin_message", lambda *a, **k: 1)
+
+    slept = []
+    monkeypatch.setattr(dw.time, "sleep", lambda s: slept.append(s))
+
+    w._run_real_iteration(1)
+
+    assert 1.2 in slept, f"应等待列表刷新: {slept}"
+    # 等待期间重新截图确认列表
+    assert browser.take_douyin_screenshot.call_count >= 1
+    clicks = [c.args[:2] for c in w.action.click.call_args_list]
+    assert any(abs(x - 2615) <= 6 and abs(y - 400) <= 6 for x, y in clicks), clicks
+
+
+def test_direct_dm_with_numeric_id_sends(monkeypatch):
+    """从主页直接进 dm、面板显示抖音号（数字）时：不做昵称校验，正常发送"""
+    from PIL import Image, ImageDraw
+
+    img = Image.new("RGB", (3024, 1898), (37, 38, 49))
+    draw = ImageDraw.Draw(img)
+    draw.rounded_rectangle((2345, 1760, 2960, 1848), radius=40, fill=(70, 71, 80))
+    draw.ellipse((2883, 1775, 2936, 1828), fill=(119, 70, 83))
+    td = tempfile.TemporaryDirectory()
+    path = Path(td.name) / "dm.png"
+    img.save(path)
+
+    recorded = []
+    monkeypatch.setattr(dw, "record_douyin_message", lambda *a, **k: recorded.append(a) or 1)
+    w, vlm, browser, _sent = make_worker(state_seq=["dm"])
+    browser.take_douyin_screenshot.return_value = str(path)
+    w._pending_user = "招财进堡🍔"
+    w._from_inbox = False  # 从主页直接进，会话天然属于当前用户
+
+    # VLM 即便被调用也返回抖音号（模拟面板显示数字）——但直接路径不应触发校验
+    vlm.detect_douyin_state.side_effect = lambda shot: {"state": "dm", "username": "91740098519"}
+
+    w._run_real_iteration(1)
+
+    assert w._after_send is True, "直接进 dm 应正常发送"
+    w.action.type_chinese.assert_called_once()
+    assert len(recorded) == 1
+    # 未触发校验读取昵称
+    assert vlm.detect_douyin_state.call_count == 0
+
+
+def test_switch_video_after_user_limit(monkeypatch):
+    """每个视频处理 N 个头像后自动切下一条视频，并重置本视频计数。"""
+    monkeypatch.setattr(dw, "is_douyin_user_messaged_recently", lambda name, days, *a, **k: False)
+    monkeypatch.setattr(dw, "record_douyin_click", lambda *a, **k: 1)
+    monkeypatch.setattr(dw, "record_douyin_message", lambda *a, **k: 1)
+
+    w, vlm, browser, _ = make_worker(state_seq=["comments"])
+    w.users_per_video = 2
+    w.next_video_scroll_clicks = 3
+    w._stats["users_per_video"] = 2
+
+    # 模拟当前视频处理了 koi / alice 两个头像
+    w._action_pick_commenter("/tmp/dy.png")
+    w._mark_processed("koi")
+    w._action_pick_commenter("/tmp/dy.png")
+    w._mark_processed("alice")
+    assert w._video_processed_count == 2
+    assert w._stats["current_video_processed"] == 2
+
+    w.action.press_key.reset_mock()
+    w.action.scroll_down.reset_mock()
+    w.action.click.reset_mock()
+
+    # 第三次仍在评论区：应先切视频，而不是继续点本视频评论
+    w._action_pick_commenter("/tmp/dy.png")
+
+    assert any(c.args[0] == "esc" for c in w.action.press_key.call_args_list)
+    assert w.action.scroll_down.call_count == 1
+    assert w.action.scroll_down.call_args.kwargs.get("clicks") == 3
+    assert w._video_processed_count == 0
+    assert w._video_index == 2
+    assert w._stats["videos_switched"] == 1
+    assert w._stats["current_video_processed"] == 0
+    assert w._comments_cache is None
+    # 重新打开了新视频评论区（VLM 评论图标定位被调用）
+    assert vlm.find_douyin_element.call_count >= 1
+
+
+# ----------------- 截流获客：意向筛选 / 话术模板 -----------------
+
+
+def test_comment_intent_match_any_all_exclude():
+    """意向关键词：any/all 命中、排除词优先、空关键词全部通过（casefold 子串）"""
+    w, *_ = make_worker()
+    w.intent_keywords = ["想学", "Buy"]
+    w.exclude_intent_keywords = ["广告"]
+    w.intent_match_mode = "any"
+
+    # any：命中任一，返回第一个命中词（原样）
+    assert w._comment_intent_match("我想学这个") == (True, "想学")
+    assert w._comment_intent_match("I WANT TO BUY") == (True, "Buy")
+    # 排除词优先：命中直接跳过，带"排除:"前缀
+    assert w._comment_intent_match("广告 想学") == (False, "排除:广告")
+    # 未命中任何意向词
+    assert w._comment_intent_match("随便看看") == (False, "")
+
+    # all：需全部命中
+    w.intent_match_mode = "all"
+    assert w._comment_intent_match("想学 buy 哦") == (True, "全部命中")
+    assert w._comment_intent_match("只想学") == (False, "")
+
+    # 空关键词：全部通过，匹配词为空
+    w.intent_keywords = []
+    w.exclude_intent_keywords = []
+    assert w._comment_intent_match("任意内容") == (True, "")
+
+
+def test_pick_commenter_intent_skip(monkeypatch):
+    """未命中意向的评论：跳过、计数、落 decision 与 skipped 事件，不点其头像"""
+    clicked_events = []
+    result_updates = []
+
+    def fake_click(*a, **k):
+        clicked_events.append((a, k))
+        return len(clicked_events)
+
+    def fake_update(*a, **k):
+        result_updates.append((a, k))
+
+    monkeypatch.setattr(dw, "record_douyin_click", fake_click)
+    monkeypatch.setattr(dw, "update_douyin_click_result", fake_update)
+    monkeypatch.setattr(dw, "record_douyin_message", lambda *a, **k: 1)
+    monkeypatch.setattr(dw, "is_douyin_user_messaged_recently", lambda name, days, *a, **k: False)
+
+    w, vlm, browser, _ = make_worker(state_seq=["comments"])
+    w.users_per_video = 0
+    w._stats["users_per_video"] = 0
+    w.intent_keywords = ["想学"]
+    w.exclude_intent_keywords = ["广告"]
+    w.intent_match_mode = "any"
+    w._detect_comment_avatars = lambda path: []  # 用 VLM 原始坐标，避免图片依赖
+    vlm.recognize_douyin_comments.return_value = {"comments": [
+        {"username": "ad_user", "avatar_center": [880, 150], "comment_text": "加群看广告"},
+        {"username": "target", "avatar_center": [880, 300], "comment_text": "想学这个"},
+    ]}
+
+    w._action_pick_commenter("/tmp/dy.png")
+
+    # 未命中用户被跳过并计数
+    assert w._stats["intent_skipped"] == 1
+    assert w._stats["total_skipped"] == 1
+    assert any(
+        d["username"] == "ad_user" and "未命中意向关键词" in d["reason"]
+        for d in w._decisions
+    ), w._decisions
+    # 跳过事件落库：带视频序号与排除词
+    assert clicked_events and clicked_events[0][0][0] == "ad_user"
+    assert clicked_events[0][1]["video_index"] == 1
+    assert clicked_events[0][1]["intent_keyword"] == "排除:广告"
+    assert any(r[0][1] == "skipped" for r in result_updates)
+    # 真正点击的是命中意向的 target
+    assert w._pending_user == "target"
+    assert w._pending_intent_keyword == "想学"
+    assert w._pending_video_index == 1
+    # 点击记录也带意向词
+    assert any(c[0][0] == "target" and c[1]["intent_keyword"] == "想学"
+               for c in clicked_events)
+
+
+def test_next_message_templates_round_robin_and_random(monkeypatch):
+    """模板变量替换 + round_robin 轮转 + random 策略"""
+    templates = [
+        {"name": "A", "text": "您好 {username}，关于「{comment}」在{video}看到您"},
+        {"name": "B", "text": "{username} 你好，{video}"},
+    ]
+    monkeypatch.setattr(dw, "get_douyin_params", lambda: {
+        "templates": templates, "template_strategy": "round_robin",
+    })
+    w = DouyinWorker(vlm=MagicMock(), browser=MagicMock(), dry_run=True, message=None)
+    w._video_index = 3
+
+    text1, name1 = w._next_message("小明", "我想咨询", "咨询")
+    assert name1 == "A"
+    assert text1 == "您好 小明，关于「我想咨询」在视频#3看到您"
+    text2, name2 = w._next_message("小红", "hi", "")
+    assert name2 == "B"
+    assert text2 == "小红 你好，视频#3"
+    text3, name3 = w._next_message("小刚", "hello", "")
+    assert name3 == "A"  # 循环回到第一个
+
+    # random 策略：固定 choice 返回第二个模板
+    w.template_strategy = "random"
+    monkeypatch.setattr(dw.random, "choice", lambda seq: seq[1])
+    text4, name4 = w._next_message("小丽", "c", "")
+    assert name4 == "B" and text4 == "小丽 你好，视频#3"
+
+
+def test_send_record_carries_video_intent_template(monkeypatch):
+    """发送记录携带 video_index / intent_keyword / template_name，且发送用模板文本"""
+    from PIL import Image, ImageDraw
+
+    img = Image.new("RGB", (3024, 1898), (37, 38, 49))
+    draw = ImageDraw.Draw(img)
+    draw.rounded_rectangle((2345, 1760, 2960, 1848), radius=40, fill=(70, 71, 80))
+    draw.ellipse((2883, 1775, 2936, 1828), fill=(119, 70, 83))
+    td = tempfile.TemporaryDirectory()
+    path = Path(td.name) / "dm.png"
+    img.save(path)
+
+    recorded = []
+    monkeypatch.setattr(
+        dw, "record_douyin_message",
+        lambda *a, **k: recorded.append((a, k)) or 1,
+    )
+    w, vlm, browser, _ = make_worker(state_seq=["dm"])
+    browser.take_douyin_screenshot.return_value = str(path)
+    w._pending_user = "koi"
+    w._pending_message = "你好小明，视频#4"
+    w._pending_template_name = "模板A"
+    w._pending_intent_keyword = "咨询"
+    w._pending_comment_text = "想咨询"
+    w._pending_video_index = 4
+
+    w._run_real_iteration(1)
+
+    # 输入的是实际模板文本，不是固定 self.message
+    assert w.action.type_chinese.call_args[0][0] == "你好小明，视频#4"
+    assert recorded and recorded[0][0][1] == "你好小明，视频#4"
+    assert recorded[0][1]["video_index"] == 4
+    assert recorded[0][1]["intent_keyword"] == "咨询"
+    assert recorded[0][1]["template_name"] == "模板A"
+    # 决策里的 message 也是实际发送文本
+    sent = [d for d in w._decisions if d["status"] == "sent"]
+    assert sent and sent[-1]["message"] == "你好小明，视频#4"
+
+
+def test_explicit_message_overrides_templates(monkeypatch):
+    """启动参数显式 message 优先于模板，模板名记为"启动参数" """
+    monkeypatch.setattr(dw, "get_douyin_params", lambda: {
+        "templates": [{"name": "A", "text": "模板-{username}"}],
+        "template_strategy": "round_robin",
+    })
+    w = DouyinWorker(
+        vlm=MagicMock(), browser=MagicMock(), dry_run=True, message="显式消息",
+    )
+    assert w._explicit_message is True
+    text, name = w._next_message("小明", "评论", "")
+    assert (text, name) == ("显式消息", "启动参数")
+
+    # 未显式传 message 时走模板，变量正常替换
+    w2 = DouyinWorker(
+        vlm=MagicMock(), browser=MagicMock(), dry_run=True, message=None,
+    )
+    text2, name2 = w2._next_message("小明", "评论", "")
+    assert (text2, name2) == ("模板-小明", "A")
+
+
+def test_fresh_stats_has_new_fields():
+    """新增统计字段存在，且保留 total_applied 兼容别名"""
+    w, *_ = make_worker()
+    for key in (
+        "intent_skipped", "profile_filter_skipped", "replied_count",
+        "converted_count", "total_applied",
+    ):
+        assert key in w._stats, f"missing stat: {key}"
+
+
+# ----------------- 主页身份筛选（排除同行） -----------------
+
+
+def test_parse_profile_count():
+    """主页数量文本解析：普通数字、逗号、万/w/k/千、非法值"""
+    parse = DouyinWorker._parse_profile_count
+    assert parse("123") == 123
+    assert parse(0) == 0
+    assert parse("1,234") == 1234
+    assert parse("1.2万") == 12000
+    assert parse("3.5w") == 35000
+    assert parse("2k") == 2000
+    assert parse("1千") == 1000
+    assert parse("") is None
+    assert parse(None) is None
+    assert parse(True) is None
+    assert parse("作品") is None
+
+
+def test_parse_douyin_id_len():
+    """抖音号位数：忽略前缀与分隔符，兼容字母数字混合号"""
+    parse = DouyinWorker._parse_douyin_id_len
+    assert parse("60658294") == 8
+    assert parse("抖音号：60658294") == 8
+    assert parse("抖音号: dy_123456789") == 11
+    assert parse("") == 0
+    assert parse(None) == 0
+
+
+def test_profile_identity_match_strictly_greater_and_any_failure(monkeypatch):
+    """开关全部关闭时放行；开启后严格大于阈值，任一不满足即拒绝"""
+    monkeypatch.setattr(dw, "get_douyin_params", lambda: {})
+    w = DouyinWorker(vlm=MagicMock(), browser=MagicMock(), dry_run=True)
+    assert w._profile_filter_enabled() is False
+    assert w._profile_identity_match({}) == (True, "")
+
+    info = {
+        "works_count": 20,
+        "following_count": 201,
+        "followers_count": 100,
+        "likes_count": 101,
+        "douyin_id_len": 9,
+    }
+    # 打开所有开关：作品 > 20、关注 > 200、粉丝 > 100、获赞 > 100、抖音号位数 > 9
+    w.profile_filter.update({
+        "works_enabled": True,
+        "following_enabled": True,
+        "followers_enabled": True,
+        "likes_enabled": True,
+        "douyin_id_enabled": True,
+    })
+    assert w._profile_filter_enabled() is True
+    ok, reason = w._profile_identity_match(info)
+    assert ok is False and "作品数20<=20" in reason
+
+    info["works_count"] = 21
+    ok, reason = w._profile_identity_match(info)
+    assert ok is False and "粉丝数100<=100" in reason
+
+    info["followers_count"] = 101
+    ok, reason = w._profile_identity_match(info)
+    assert ok is False and "抖音号位数9<=9" in reason
+
+    info["douyin_id_len"] = 10
+    assert w._profile_identity_match(info) == (True, "")
+
+    # 识别失败按不通过处理
+    info["likes_count"] = None
+    ok, reason = w._profile_identity_match(info)
+    assert ok is False and "识别失败" in reason
+
+
+def test_action_on_profile_skips_dm_when_identity_fails(monkeypatch):
+    """主页身份校验不通过：不点私信按钮、不发送、统计与决策日志正确"""
+    monkeypatch.setattr(dw, "get_douyin_params", lambda: {
+        "profile_filter": {"works_enabled": True, "works_min": 20},
+    })
+    w, vlm, browser, _ = make_worker(
+        state_seq=["profile"], disable_profile_filter=False,
+    )
+    vlm.recognize_douyin_profile_info.return_value = {
+        "username": "同行用户",
+        "works_count": "5",
+        "following_count": "300",
+        "followers_count": "500",
+        "likes_count": "800",
+        "douyin_id": "1234567890",
+    }
+    result_updates = []
+    monkeypatch.setattr(
+        dw, "update_douyin_click_result",
+        lambda *a, **k: result_updates.append((a, k)),
+    )
+    w._pending_user = "同行用户"
+    w._pending_message = "你好"
+    w._current_click_event_id = 7
+
+    w._action_on_profile("/tmp/dy.png", "同行用户")
+
+    vlm.recognize_douyin_profile_info.assert_called_once()
+    vlm.find_douyin_element.assert_not_called()
+    assert w._stats["profile_filter_skipped"] == 1
+    assert w._stats["total_skipped"] == 1
+    assert w._after_send is True
+    assert w._pending_user == ""
+    assert any(
+        d["username"] == "同行用户" and "主页身份不符:作品数5<=20" in d["reason"]
+        for d in w._decisions
+    ), w._decisions
+    assert result_updates and result_updates[0][0][1] == "skipped"
+
+
+def test_check_profile_identity_passes_and_uses_vlm(monkeypatch):
+    """开启身份筛选时调用 VLM 识别并把结果解析成数值"""
+    monkeypatch.setattr(dw, "get_douyin_params", lambda: {
+        "profile_filter": {
+            "works_enabled": True,
+            "works_min": 20,
+            "douyin_id_enabled": True,
+            "douyin_id_min_len": 9,
+        },
+    })
+    w, vlm, _, _ = make_worker(disable_profile_filter=False)
+    vlm.recognize_douyin_profile_info.return_value = {
+        "username": "目标用户",
+        "works_count": "1.2万",
+        "following_count": "360",
+        "followers_count": "53",
+        "likes_count": "39",
+        "douyin_id": "抖音号：12345678901",
+    }
+
+    ok, reason, info = w._check_profile_identity("/tmp/dy.png", "目标用户")
+
+    assert ok is True and reason == ""
+    assert info["works_count"] == 12000
+    assert info["following_count"] == 360
+    assert info["followers_count"] == 53
+    assert info["likes_count"] == 39
+    assert info["douyin_id_len"] == 11
+
+
+# ----------------- 第一个作品发布日期筛选 -----------------
+
+
+def test_parse_publish_date():
+    """发布日期解析：标准日期、中文日期、月日、相对时间、非法值"""
+    from datetime import date
+
+    parse = DouyinWorker._parse_publish_date
+    today = date(2026, 12, 24)
+    assert parse("2026-12-20", today) == date(2026, 12, 20)
+    assert parse("2026/1/5", today) == date(2026, 1, 5)
+    assert parse("2026年11月8日", today) == date(2026, 11, 8)
+    assert parse("12月20日", today) == date(2026, 12, 20)
+    assert parse("3天前", today) == date(2026, 12, 21)
+    assert parse("6天前", today) == date(2026, 12, 18)
+    assert parse("2周前", today) == date(2026, 12, 10)
+    assert parse("1个月前", today) == date(2026, 11, 24)
+    assert parse("30天前", today) == date(2026, 11, 24)
+    assert parse("昨天", today) == date(2026, 12, 23)
+    assert parse("刚刚", today) == today
+    assert parse("3小时前", today) == today
+    assert parse("1分钟前", today) == today
+    assert parse("前天", today) == date(2026, 12, 22)
+    assert parse("1年前", today) == date(2025, 12, 24)
+    assert parse("", today) is None
+    assert parse("无法识别", today) is None
+    assert parse("2026-02-30", today) is None
+
+
+def test_video_date_filter_enabled_and_strictly_later(monkeypatch):
+    """仅开启日期开关时身份筛选生效；发布日期必须严格晚于设定日期"""
+    monkeypatch.setattr(dw, "get_douyin_params", lambda: {
+        "profile_filter": {"video_date_enabled": True, "video_date_min": "2026-10-01"},
+    })
+    w, vlm, _, _ = make_worker(disable_profile_filter=False)
+    assert w._profile_filter_enabled() is True
+    assert w._video_date_rule_enabled() is True
+
+    vlm.recognize_douyin_video_date.return_value = {"publish_date": "2026-10-01"}
+    ok, reason, info = w._check_first_video_date("/tmp/dy.png", "同行", 3)
+    assert ok is False and "2026-10-01<=2026-10-01" in reason
+    assert info["publish_date"] == "2026-10-01"
+    w.action.press_key.assert_called()
+
+    vlm.recognize_douyin_video_date.return_value = {"publish_date": "2026-12-01"}
+    ok, reason, _ = w._check_first_video_date("/tmp/dy.png", "客户", 3)
+    assert ok is True and reason == ""
+
+
+def test_video_date_no_works_or_unreadable_passes(monkeypatch):
+    """主页无作品、未找到第一个作品、日期无法识别时均放行，避免误杀真实客户"""
+    monkeypatch.setattr(dw, "get_douyin_params", lambda: {
+        "profile_filter": {"video_date_enabled": True, "video_date_min": "2026-10-01"},
+    })
+    w, vlm, _, _ = make_worker(disable_profile_filter=False)
+
+    ok, _, info = w._check_first_video_date("/tmp/dy.png", "无作品", 0)
+    assert ok is True and info.get("no_works") is True
+    vlm.find_douyin_element.assert_not_called()
+
+    vlm.find_douyin_element.side_effect = None
+    vlm.find_douyin_element.return_value = {"found": False}
+    ok, _, info = w._check_first_video_date("/tmp/dy.png", "无封面", 2)
+    assert ok is True and info.get("no_video_found") is True
+
+    vlm.find_douyin_element.return_value = {"found": True, "center": [100, 400]}
+    vlm.recognize_douyin_video_date.return_value = {"publish_date": ""}
+    ok, _, info = w._check_first_video_date("/tmp/dy.png", "无日期", 2)
+    assert ok is True and info.get("publish_date") is None
+
+
+def test_action_on_profile_skips_dm_when_video_date_fails(monkeypatch):
+    """作品发布日期不符时：跳过私信、不点私信按钮、统计与决策日志正确"""
+    monkeypatch.setattr(dw, "get_douyin_params", lambda: {
+        "profile_filter": {"video_date_enabled": True, "video_date_min": "2026-10-01"},
+    })
+    w, vlm, _, _ = make_worker(
+        state_seq=["profile"], disable_profile_filter=False,
+    )
+    vlm.recognize_douyin_profile_info.return_value = {
+        "username": "同行",
+        "works_count": "3",
+        "following_count": "300",
+        "followers_count": "500",
+        "likes_count": "800",
+        "douyin_id": "1234567890",
+    }
+    vlm.find_douyin_element.return_value = {"found": True, "center": [100, 400]}
+    vlm.recognize_douyin_video_date.return_value = {"publish_date": "2025-05-01"}
+    result_updates = []
+    monkeypatch.setattr(
+        dw, "update_douyin_click_result",
+        lambda *a, **k: result_updates.append((a, k)),
+    )
+    w._pending_user = "同行"
+    w._current_click_event_id = 9
+
+    w._action_on_profile("/tmp/dy.png", "同行")
+
+    vlm.recognize_douyin_video_date.assert_called_once()
+    prompts = [c.args[1] for c in vlm.find_douyin_element.call_args_list]
+    assert any("第一个视频封面" in p for p in prompts)
+    assert not any("私信" in p for p in prompts)
+    assert w._stats["profile_filter_skipped"] == 1
+    assert w._stats["total_skipped"] == 1
+    assert w._after_send is True
+    assert any(
+        "作品发布日期2025-05-01<=2026-10-01" in d["reason"]
+        for d in w._decisions
+    ), w._decisions
+    assert result_updates and result_updates[0][0][1] == "skipped"
+
+
+def test_video_date_check_uses_bottom_left_crop_and_clicks_back_arrow(monkeypatch):
+    """日期裁剪取左下角 @作者 · 日期区域，返回主页优先点左上角返回按钮"""
+    monkeypatch.setattr(dw, "get_douyin_params", lambda: {
+        "profile_filter": {"video_date_enabled": True, "video_date_min": "2026-12-01"},
+    })
+    w, vlm, browser, _ = make_worker(disable_profile_filter=False)
+    vlm.find_douyin_element.side_effect = None
+    vlm.find_douyin_element.return_value = {"found": True, "center": [100, 400]}
+    vlm.recognize_douyin_video_date.return_value = {"publish_date": "2025-03-01"}
+    monkeypatch.setattr(w, "_detect_video_back", lambda shot: (80, 76))
+
+    ok, reason, info = w._check_first_video_date("/tmp/dy.png", "同行", 3)
+
+    assert ok is False and "2025-03-01<=2026-12-01" in reason
+    assert info["publish_date"] == "2025-03-01"
+    assert vlm.recognize_douyin_video_date.call_args[1]["crop_ratio"] == (0.0, 0.90, 0.40, 1.0)
+    assert any(
+        c.kwargs.get("description") == "点击视频页返回主页按钮"
+        for c in w.action.click.call_args_list
+    )
+    w.action.press_key.assert_not_called()
+
+
+def test_video_date_falls_back_to_raw_text(monkeypatch):
+    """VLM 未给出 YYYY-MM-DD 时，用原始时间文本兜底解析（如 3小时前 / 40天前）"""
+    monkeypatch.setattr(dw, "get_douyin_params", lambda: {
+        "profile_filter": {"video_date_enabled": True, "video_date_min": "2026-12-01"},
+    })
+    w, vlm, _, _ = make_worker(disable_profile_filter=False)
+    vlm.find_douyin_element.side_effect = None
+    vlm.find_douyin_element.return_value = {"found": True, "center": [100, 400]}
+    monkeypatch.setattr(w, "_detect_video_back", lambda shot: (80, 76))
+
+    vlm.recognize_douyin_video_date.return_value = {
+        "publish_date": "", "raw_text": "3小时前",
+    }
+    ok, _, info = w._check_first_video_date("/tmp/dy.png", "活跃用户", 3)
+    from datetime import date as _date
+    assert ok is True and info["publish_date"] == _date.today().isoformat()
+
+    vlm.recognize_douyin_video_date.return_value = {
+        "publish_date": "", "raw_text": "40天前",
+    }
+    ok, reason, _ = w._check_first_video_date("/tmp/dy.png", "老作品", 3)
+    assert ok is False and "作品发布日期" in reason
+
+
+def test_wait_for_works_grid_until_thumbnail_loaded():
+    """作品区还在加载转圈时等待刷新，直到缩略图出现再找第一个作品"""
+    from PIL import Image, ImageDraw
+
+    w, _, browser, _ = make_worker()
+    w.wait["after_avatar"] = 2.0
+    td = tempfile.TemporaryDirectory()
+    dark = Path(td.name) / "loading.png"
+    loaded = Path(td.name) / "loaded.png"
+    Image.new("RGB", (1000, 800), (25, 27, 36)).save(dark)
+    img = Image.new("RGB", (1000, 800), (25, 27, 36))
+    ImageDraw.Draw(img).rectangle((0, 300, 250, 650), fill=(180, 160, 140))
+    img.save(loaded)
+    browser.take_douyin_screenshot.side_effect = [str(loaded)]
+
+    assert w._wait_for_works_grid(str(dark)) == str(loaded)
+    browser.take_douyin_screenshot.assert_called_once()
+
+
+def test_search_and_open_video(monkeypatch):
+    """启动关键词检索：点搜索框 -> 输入关键词回车 -> 点开结果第一个视频"""
+    from app.core.douyin_worker import DouyinWorker
+
+    w, vlm, browser, _ = make_worker()
+    w.search_keyword = "釜山行2"
+    w._wait = lambda *a, **k: None
+    vlm.find_douyin_element.side_effect = None
+    vlm.find_douyin_element.return_value = {"found": True, "center": [500, 40]}
+    w.action.type_chinese.return_value = True
+
+    w._search_and_open_video()
+
+    assert w.action.type_chinese.call_args[0][0] == "釜山行2"
+    w.action.clear_input.assert_called_once()
+    assert w.action.clear_input.call_args.kwargs["description"] == "清空搜索框旧关键词"
+    assert any(c.args[0] == "enter" for c in w.action.press_key.call_args_list)
+    descs = [c.kwargs.get("description") for c in w.action.click.call_args_list]
+    assert "点击顶部搜索框" in descs
+    assert "点击搜索结果第一个视频" in descs
+    assert vlm.find_douyin_element.call_count == 2
+    assert "顶部中间的搜索框" in vlm.find_douyin_element.call_args_list[0][0][1]
+    assert "第一个视频封面" in vlm.find_douyin_element.call_args_list[1][0][1]
+
+    # 空关键词时不执行任何检索动作
+    w2, vlm2, _, _ = make_worker()
+    w2.search_keyword = ""
+    w2._search_and_open_video()
+    vlm2.find_douyin_element.assert_not_called()
+
+
+def test_detect_feed_comment_icon_arr():
+    """右侧图标列按竖排顺序定位评论气泡，兼容推荐页与搜索详情页的不同高度"""
+    import numpy as np
+
+    w, *_ = make_worker()
+    arr = np.full((1000, 1000, 3), (25, 27, 36), dtype=np.uint8)
+    for cy in (380, 480, 580, 680, 780):
+        arr[cy - 12:cy + 12, 958:982] = (240, 240, 240)
+    assert w._detect_feed_comment_icon_arr(arr) == (969, 579)
+
+    # 6 个图标（含未带红点的头像）时取第 4 个
+    arr2 = np.full((1000, 1000, 3), (25, 27, 36), dtype=np.uint8)
+    for cy in (360, 440, 520, 600, 680, 760):
+        arr2[cy - 12:cy + 12, 958:982] = (240, 240, 240)
+    assert w._detect_feed_comment_icon_arr(arr2) == (969, 599)
+
+
+def test_detect_search_first_video_arr():
+    """搜索结果第一个视频通过封面矩形像素识别中心，不落边缘/空白带"""
+    import numpy as np
+
+    w, *_ = make_worker()
+    arr = np.full((1000, 1600, 3), (22, 24, 34), dtype=np.uint8)
+    # 模拟多列卡片：第一行三个封面，封面内部含深色画面避免单行误判
+    for left in (35, 345, 655):
+        arr[140:380, left:left + 250] = (150, 130, 110)
+        arr[200:240, left + 40:left + 120] = (30, 30, 35)
+    assert w._detect_search_first_video_arr(arr) == (160, 259)
+
+    # 仍是搜索结果网格；视频详情页（右侧竖排图标）不算
+    assert w._is_search_results_grid(_save_tmp_arr(arr, "grid")) is True
+    detail = np.full((1000, 1600, 3), (22, 24, 34), dtype=np.uint8)
+    for cy in (380, 480, 580, 680, 780):
+        detail[cy - 12:cy + 12, 958:982] = (240, 240, 240)
+    assert w._is_search_results_grid(_save_tmp_arr(detail, "detail")) is False
+
+
+def _save_tmp_arr(arr, name: str = "grid") -> str:
+    from PIL import Image
+
+    path = Path(tempfile.gettempdir()) / f"dy_search_{name}_test.png"
+    Image.fromarray(arr).save(path)
+    return str(path)
+
+
+def test_search_and_open_video_retries_when_still_on_grid(monkeypatch):
+    """像素定位点开第一个视频后若仍停在搜索结果页，则重新识别并重试一次"""
+    import numpy as np
+
+    w, vlm, browser, _ = make_worker()
+    w.search_keyword = "熊大"
+    w._wait = lambda *a, **k: None
+    w.click_jitter = 0
+    vlm.find_douyin_element.side_effect = None
+    vlm.find_douyin_element.return_value = {"found": True, "center": [200, 250]}
+    browser.douyin_screenshot_to_screen.side_effect = lambda x, y: (x, y)
+
+    grid = np.full((1000, 1600, 3), (22, 24, 34), dtype=np.uint8)
+    for left in (35, 345, 655):
+        grid[140:380, left:left + 250] = (150, 130, 110)
+    grid_path = _save_tmp_arr(grid, "retry_grid")
+    detail = np.full((1000, 1600, 3), (22, 24, 34), dtype=np.uint8)
+    for cy in (380, 480, 580, 680, 780):
+        detail[cy - 12:cy + 12, 958:982] = (240, 240, 240)
+    detail_path = _save_tmp_arr(detail, "retry_detail")
+
+    # 搜索前截图 → 搜索结果截图 → 第一次点击后仍为网格 → 第二次点击后详情页
+    browser.take_douyin_screenshot.side_effect = [
+        "/tmp/dy.png", grid_path, grid_path, detail_path,
+    ]
+    w.action.type_chinese.return_value = True
+
+    w._search_and_open_video()
+
+    clicks = [c for c in w.action.click.call_args_list
+              if c.kwargs.get("description") == "点击搜索结果第一个视频"]
+    assert len(clicks) == 2
+    # 点击位置是封面中心，而非 VLM 先前给出的边缘坐标
+    assert clicks[0].args == (160, 259)
+    assert clicks[1].args == (200, 250)
+
+
+def test_has_comments_tab_both_layouts():
+    """评论区红线在推荐页约 11% 高度、搜索详情页约 5% 高度，两种都要识别"""
+    import numpy as np
+
+    w, *_ = make_worker()
+    for y_ratio in (0.05, 0.11):
+        arr = np.full((1000, 1600, 3), (22, 24, 34), dtype=np.uint8)
+        arr[int(1000 * y_ratio):int(1000 * y_ratio) + 4, 1220:1270] = (235, 50, 60)
+        assert w._has_comments_tab(arr) is True
+        assert w._classify_pixel_state_arr(arr) == "comments"
+
+    # 右上角红色按钮不算评论区
+    arr = np.full((1000, 1600, 3), (22, 24, 34), dtype=np.uint8)
+    arr[30:36, 1420:1500] = (235, 50, 60)
+    assert w._has_comments_tab(arr) is False
+
+
+def test_comments_not_misclassified_as_dm_before_dm_button(monkeypatch):
+    """未点私信按钮前，评论区输入条即使被判成 dm，也必须走点头像分支"""
+    import numpy as np
+    from PIL import Image, ImageDraw
+
+    w, vlm, browser, _ = make_worker()
+    w._dm_expected = False
+    w._pending_user = ""
+    w._after_send = False
+
+    img = Image.new("RGB", (1920, 1182), (28, 28, 40))
+    draw = ImageDraw.Draw(img)
+    for cy in (181, 367, 553):
+        draw.ellipse((1392, cy - 24, 1440, cy + 24), fill=(150, 150, 150))
+    # 底部评论输入框（与私信输入条相似）
+    draw.rounded_rectangle((1380, 1130, 1900, 1175), radius=20, fill=(70, 71, 80))
+    path = Path(tempfile.gettempdir()) / "dy_comments_with_input_test.png"
+    img.save(path)
+    browser.take_douyin_screenshot.return_value = str(path)
+
+    assert w._classify_pixel_state(str(path)) == "dm"
+    assert w._looks_like_comments_panel(str(path)) is True
+
+    picked, sent = [], []
+    monkeypatch.setattr(w, "_action_pick_commenter", lambda shot: picked.append(shot))
+    monkeypatch.setattr(w, "_action_send_dm", lambda shot, username: sent.append(username))
+    w._run_real_iteration(1)
+    assert len(picked) == 1 and sent == []
+    assert w._last_state == "comments"
+
+
+def test_wait_for_comments_loaded_before_scrolling():
+    """评论区「加载中」时等待头像渲染，不直接滚动跳过前几条评论"""
+    import numpy as np
+    from PIL import Image, ImageDraw
+
+    w, vlm, browser, _ = make_worker()
+    w.wait["after_open_comments"] = 1.0
+    loading = Image.new("RGB", (1920, 1182), (28, 28, 40))
+    loading_path = Path(tempfile.gettempdir()) / "dy_comments_loading_test.png"
+    loading.save(loading_path)
+
+    ready = Image.new("RGB", (1920, 1182), (28, 28, 40))
+    draw = ImageDraw.Draw(ready)
+    for cy in (181, 367):
+        draw.ellipse((1392, cy - 24, 1440, cy + 24), fill=(150, 150, 150))
+    ready_path = Path(tempfile.gettempdir()) / "dy_comments_ready_test.png"
+    ready.save(ready_path)
+    browser.take_douyin_screenshot.side_effect = [str(ready_path)]
+
+    assert w._wait_for_comments_loaded(str(loading_path)) == str(ready_path)
+    assert browser.take_douyin_screenshot.call_count == 1
+
+
+def test_profile_dm_fallback_never_clicks_search_box(monkeypatch):
+    """主页私信按钮 VLM 兜底误指向顶部搜索框时，忽略且不点击"""
+    from PIL import Image
+
+    w, vlm, browser, _ = make_worker()
+    w._dm_expected = False
+    w._pending_user = "目标用户"
+    w._after_send = False
+    profile = Image.new("RGB", (1920, 1182), (28, 28, 40))
+    path = Path(tempfile.gettempdir()) / "dy_profile_with_search_test.png"
+    profile.save(path)
+    browser.take_douyin_screenshot.return_value = str(path)
+    w._detect_profile_dm_button = lambda shot: None
+    vlm.find_douyin_element.return_value = {"found": True, "center": [900, 60]}
+
+    clicks_before = w.action.click.call_count
+    w._action_on_profile(str(path), "目标用户")
+    assert w.action.click.call_count == clicks_before
+    assert w._dm_expected is False
+
+
+def test_video_back_thin_chevron_and_no_comment_click_on_failure(monkeypatch):
+    """细线返回箭头可检出；日期页返回失败时绝不点右侧评论按钮"""
+    import numpy as np
+    from PIL import Image, ImageDraw
+
+    w, vlm, browser, _ = make_worker()
+    img = Image.new("RGB", (1920, 1154), (28, 28, 40))
+    draw = ImageDraw.Draw(img)
+    draw.line((82, 68, 72, 80), fill=(190, 190, 190), width=3)
+    draw.line((72, 80, 82, 92), fill=(190, 190, 190), width=3)
+    arr = np.asarray(img)
+    pos = w._detect_video_back_arr(arr)
+    assert pos is not None and abs(pos[0] - 77) <= 8 and abs(pos[1] - 80) <= 8
+
+    path = Path(tempfile.gettempdir()) / "dy_video_back_test.png"
+    img.save(path)
+    w.wait["after_click"] = 0.5
+    monkeypatch.setattr(w, "_wait_for", lambda *a, **k: False)
+    browser.take_douyin_screenshot.return_value = str(path)
+
+    assert w._return_to_profile_from_video(str(path)) is False
+    assert w._feed_back_to_profile is True
+
+    # 下一个 feed 轮次只允许返回主页，不打开评论区
+    opened = []
+    monkeypatch.setattr(w, "_action_open_comments", lambda shot: opened.append(shot))
+    vlm.detect_douyin_state.return_value = {"state": "feed", "username": ""}
+    w._run_real_iteration(1)
+    assert opened == []
+    assert w._feed_back_to_profile is False
+
+
+# ----------------- 周期节奏控制 -----------------
+
+class _FakeClock:
+    def __init__(self, t: float = 1000.0):
+        self.t = t
+        self.slept: list[float] = []
+
+    def monotonic(self) -> float:
+        return self.t
+
+    def sleep(self, seconds: float) -> None:
+        self.slept.append(seconds)
+        self.t += seconds
+
+
+def test_cycle_config_defaults_and_clamp(monkeypatch):
+    """默认开启 30~40s，后端配置可覆盖；误填 0 或下限大于上限时做兜底"""
+    assert dw._DEFAULT_DOUYIN_CONFIG["cycle_enabled"] is True
+    assert dw._DEFAULT_DOUYIN_CONFIG["cycle_min_seconds"] == 30
+    assert dw._DEFAULT_DOUYIN_CONFIG["cycle_max_seconds"] == 40
+    monkeypatch.setattr(dw, "get_douyin_params", lambda: {
+        "cycle_enabled": True, "cycle_min_seconds": 12, "cycle_max_seconds": 18,
+    })
+    w, _, _, _ = make_worker()
+    assert w.config["cycle_enabled"] is True
+    assert w.config["cycle_min_seconds"] == 12
+    assert w.config["cycle_max_seconds"] == 18
+
+    w2 = DouyinWorker(vlm=MagicMock(), browser=MagicMock(), dry_run=True)
+    assert w2.cycle_enabled is True
+    assert w2.cycle_min_seconds == 12
+    assert w2.cycle_max_seconds == 18
+
+    monkeypatch.setattr(dw, "get_douyin_params", lambda: {
+        "cycle_enabled": True, "cycle_min_seconds": 0, "cycle_max_seconds": 0,
+    })
+    w3 = DouyinWorker(vlm=MagicMock(), browser=MagicMock(), dry_run=True)
+    assert w3.cycle_enabled is True
+    assert w3.cycle_min_seconds == 1
+    assert w3.cycle_max_seconds == 1
+
+    monkeypatch.setattr(dw, "get_douyin_params", lambda: {
+        "cycle_enabled": True, "cycle_min_seconds": 50, "cycle_max_seconds": 20,
+    })
+    w4 = DouyinWorker(vlm=MagicMock(), browser=MagicMock(), dry_run=True)
+    assert w4.cycle_min_seconds == 50
+    assert w4.cycle_max_seconds == 50
+
+    monkeypatch.setattr(dw, "get_douyin_params", lambda: {"cycle_enabled": False})
+    w5 = DouyinWorker(vlm=MagicMock(), browser=MagicMock(), dry_run=True)
+    assert w5.cycle_enabled is False
+
+
+def test_cycle_begin_random_target_and_budget_top_up(monkeypatch):
+    """点头像时随机取目标时长，回到评论区补齐剩余；超时不补等；停止立即退出"""
+    w, _, _, _ = make_worker()
+    w.cycle_enabled = True
+    w.cycle_min_seconds = 30
+    w.cycle_max_seconds = 40
+    clock = _FakeClock()
+    monkeypatch.setattr(dw, "time", clock)
+    monkeypatch.setattr(dw.random, "uniform", lambda a, b: 35.0)
+
+    w._begin_cycle()
+    assert w._cycle_target == 35.0
+    assert w._cycle_started_at == clock.t
+
+    # 前面动作已经耗时 12s，只补 23s
+    clock.t += 12.0
+    w._wait_cycle_budget()
+    assert sum(clock.slept) == pytest.approx(23.0, abs=0.3)
+    assert w._cycle_started_at is None and w._cycle_target == 0.0
+
+    # 实际动作已超过目标：不再补等
+    clock.slept.clear()
+    w._begin_cycle()
+    clock.t += 41.0
+    w._wait_cycle_budget()
+    assert clock.slept == []
+
+    # 停止请求时不等待
+    clock.slept.clear()
+    w._begin_cycle()
+    w._stop_requested = True
+    w._wait_cycle_budget()
+    assert clock.slept == []
+
+    # 开关关闭：不控节奏
+    w._stop_requested = False
+    w.cycle_enabled = False
+    w._begin_cycle()
+    assert w._cycle_started_at is None
+
+
+def test_cycle_pacing_applied_before_next_avatar_click(monkeypatch):
+    """_action_pick_commenter 在第二个头像点击前补齐周期，并在点击后开启新周期"""
+    w, vlm, browser, _ = make_worker()
+    w.cycle_enabled = True
+    w.cycle_min_seconds = 30
+    w.cycle_max_seconds = 40
+    w._detect_comment_avatars = lambda path: []
+    vlm.recognize_douyin_comments.side_effect = [
+        {"comments": [{"username": "koi", "avatar_center": [880, 150], "comment_text": "想学"}]},
+        {"comments": [{"username": "alice", "avatar_center": [880, 300], "comment_text": "想学"}]},
+    ]
+    clock = _FakeClock()
+    monkeypatch.setattr(dw, "time", clock)
+    monkeypatch.setattr(dw.random, "uniform", lambda a, b: 35.0)
+    events: list[str] = []
+    orig_click = w._click
+    monkeypatch.setattr(w, "_click", lambda *a, **k: events.append("click") or orig_click(*a, **k))
+    orig_wait = w._wait_cycle_budget
+    monkeypatch.setattr(w, "_wait_cycle_budget",
+                        lambda: events.append("budget") or orig_wait())
+
+    # 第一个头像：无待补齐周期，点击后开启周期
+    w._action_pick_commenter("/tmp/dy.png")
+    assert events == ["budget", "click"]
+    assert w._cycle_target == 35.0
+    assert w._pending_user == "koi"
+
+    # 模拟主页/私信/关闭/返回耗时 10s，画面变化后下一个头像点击前补齐 25s
+    w._mark_processed("koi")
+    w._comments_cache = None
+    clock.t += 10.0
+    w._action_pick_commenter("/tmp/dy.png")
+    assert events == ["budget", "click", "budget", "click"]
+    assert sum(clock.slept) == pytest.approx(25.0, abs=0.3)
+    assert w._cycle_started_at == clock.t
+
+
+# ----------------- 兜底边界：截图失败 / 页面契约 / 误点纠正 -----------------
+
+def _make_dm_panel_image(path: Path) -> str:
+    from PIL import Image, ImageDraw
+    img = Image.new("RGB", (3024, 1898), (37, 38, 49))
+    draw = ImageDraw.Draw(img)
+    draw.rounded_rectangle((2345, 1760, 2960, 1848), radius=40, fill=(70, 71, 80))
+    draw.ellipse((2883, 1775, 2936, 1828), fill=(119, 70, 83))
+    draw.line((2940, 156, 2960, 176), fill=(150, 150, 150), width=4)
+    draw.line((2940, 176, 2960, 156), fill=(150, 150, 150), width=4)
+    img.save(path)
+    return str(path)
+
+
+def test_screenshot_failure_retries_and_breaker(monkeypatch):
+    """截图失败先重前置窗口重试；连续 3 轮失败则明确报错停止"""
+    w, _, browser, _ = make_worker()
+    monkeypatch.setattr(dw.time, "sleep", lambda s: None)
+    browser.take_douyin_screenshot.side_effect = [None, "/tmp/dy_ok.png"]
+    assert w._take_shot("dy_1.png") == "/tmp/dy_ok.png"
+    assert browser.bring_douyin_to_front.call_count == 1
+    assert w._shot_fail_streak == 0
+
+    browser.take_douyin_screenshot.side_effect = None
+    browser.take_douyin_screenshot.return_value = None
+    for _ in range(3):
+        assert w._take_shot("dy_fail.png") is None
+    assert w._shot_fail_streak == 3
+    assert w._stop_requested is True
+    assert "连续 3 轮截图失败" in (w._error or "")
+
+
+def test_page_action_contract_covers_all_states():
+    """页面-动作契约覆盖全部业务状态"""
+    assert set(dw.PAGE_ACTION_CONTRACT) == {
+        dw.S_FEED, dw.S_COMMENTS, dw.S_PROFILE,
+        dw.S_DM, dw.S_DM_INBOX, dw.S_OTHER,
+    }
+
+
+def test_unexpected_dm_panel_without_target_never_sends(monkeypatch):
+    """未点私信按钮且无目标上下文时误入私信面板：禁止发送，触发纠正"""
+    dm_path = _make_dm_panel_image(Path(tempfile.gettempdir()) / "dy_unexpected_dm.png")
+    w, vlm, browser, _ = make_worker(state_seq=["dm"])
+    browser.take_douyin_screenshot.return_value = dm_path
+    w._dm_expected = False
+    w._pending_user = ""
+    w._after_send = False
+    monkeypatch.setattr(dw, "record_douyin_message", lambda *a, **k: 1)
+
+    w._run_real_iteration(1)
+
+    w.action.type_chinese.assert_not_called()
+    assert w._stats["recovered_count"] == 1
+    assert w._dm_expected is False
+    assert w._stats["sent_count"] == 0
+
+
+def test_recover_to_safe_state_closes_dm_and_clears_context(monkeypatch):
+    """统一纠正：关私信面板回到评论区，并清理 pending 上下文与悬空点击事件"""
+    from PIL import Image, ImageDraw
+    dm_path = _make_dm_panel_image(Path(tempfile.gettempdir()) / "dy_recover_dm.png")
+    comments = Image.new("RGB", (3024, 1898), (28, 28, 40))
+    cdraw = ImageDraw.Draw(comments)
+    cdraw.rectangle((2186, 206, 2243, 208), fill=(254, 44, 85))
+    for cy in (396, 691, 983):
+        cdraw.ellipse((2195, cy - 43, 2281, cy + 43), fill=(120, 120, 120))
+    comments_path = Path(tempfile.gettempdir()) / "dy_recover_comments.png"
+    comments.save(comments_path)
+
+    w, _, browser, _ = make_worker()
+    images = [dm_path, str(comments_path)]
+    browser.take_douyin_screenshot.side_effect = lambda *a, **k: images.pop(0) if images else str(comments_path)
+    w._dm_expected = True
+    w._after_send = True
+    w._from_inbox = True
+    w._pending_user = "koi"
+    w._comments_cache = ([100], [])
+    w._current_click_event_id = 42
+    updates = []
+    monkeypatch.setattr(dw, "update_douyin_click_result", lambda *a, **k: updates.append((a, k)))
+
+    assert w._recover_to_safe_state(dm_path, "测试误点") is True
+    assert w._stats["recovered_count"] == 1
+    assert w._dm_expected is False and w._after_send is False
+    assert w._from_inbox is False and w._pending_user == ""
+    assert w._comments_cache is None and w._current_click_event_id is None
+    assert updates and updates[0][0][1] == "failed"
+    assert any(c.args[0] > 2800 and c.args[1] < 300 for c in w.action.click.call_args_list)
+
+
+def test_verify_state_triggers_recovery_only_when_wait_enabled(monkeypatch):
+    """动作后未进入预期页面时触发纠正；零等待/测试环境直接放行"""
+    dm_path = _make_dm_panel_image(Path(tempfile.gettempdir()) / "dy_verify_fail.png")
+    w, _, browser, _ = make_worker()
+    browser.take_douyin_screenshot.return_value = dm_path
+    monkeypatch.setattr(w, "_wait_for", lambda *a, **k: False)
+
+    assert w._verify_state({dw.S_PROFILE}, "after_avatar", "进入主页") is True
+    assert w._stats["recovered_count"] == 0
+
+    w.wait["after_avatar"] = 1.0
+    assert w._verify_state({dw.S_PROFILE}, "after_avatar", "进入主页") is False
+    assert w._stats["recovered_count"] == 1
+
+
+def test_no_blind_coordinate_clicks_when_detection_fails(monkeypatch):
+    """识别不到评论图标/关闭按钮/返回箭头时，不盲点任何固定比例坐标"""
+    from PIL import Image
+    blank = Image.new("RGB", (3024, 1898), (28, 28, 40))
+    blank_path = Path(tempfile.gettempdir()) / "dy_blank_no_icon.png"
+    blank.save(blank_path)
+    path = str(blank_path)
+
+    w, vlm, browser, _ = make_worker()
+    browser.take_douyin_screenshot.return_value = path
+    vlm.find_douyin_element.side_effect = None
+    vlm.find_douyin_element.return_value = {"found": False}
+    w._detect_feed_comment_icon = lambda shot: None
+    w._action_open_comments(path)
+    w.action.click.assert_not_called()
+    assert w._no_progress == 1
+
+    w._reset_progress()
+    w._detect_dm_close_x = lambda shot: None
+    w._action_close_dm(path)
+    w.action.click.assert_not_called()
+    assert any(c.args[0] == "esc" for c in w.action.press_key.call_args_list)
+
+    w.action.press_key.reset_mock()
+    w._detect_video_back = lambda shot: None
+    w._wait_for = lambda *a, **k: True
+    assert w._return_to_profile_from_video(path) is True
+    w.action.click.assert_not_called()
+    assert any(c.args[0] == "esc" for c in w.action.press_key.call_args_list)
+
+
+def test_default_search_keyword_and_override(monkeypatch):
+    """默认搜索关键词「单身奶爸」；显式传自定义词或空串时分别覆盖/关闭检索"""
+    monkeypatch.setattr(dw, "get_douyin_params", lambda: {"search_keyword": "单身奶爸"})
+    w = DouyinWorker(vlm=MagicMock(), browser=MagicMock(), dry_run=True)
+    assert w.search_keyword == "单身奶爸"
+
+    w2 = DouyinWorker(
+        vlm=MagicMock(), browser=MagicMock(), dry_run=True,
+        search_keyword="宝妈副业",
+    )
+    assert w2.search_keyword == "宝妈副业"
+
+    w3 = DouyinWorker(
+        vlm=MagicMock(), browser=MagicMock(), dry_run=True,
+        search_keyword="",
+    )
+    assert w3.search_keyword == ""
+
+
+def test_worker_account_passed_to_dedup_and_records(monkeypatch):
+    """Worker 将账号标识透传到去重、今日计数和事件/私信落库"""
+    seen: dict = {}
+
+    def fake_dedup(name, days, account=None):
+        seen["dedup"] = account
+        return False
+
+    def fake_click(*a, **k):
+        seen["click"] = k.get("account")
+        return 1
+
+    def fake_today(account=None):
+        seen["today"] = account
+        return 0
+
+    monkeypatch.setattr(dw, "is_douyin_user_messaged_recently", fake_dedup)
+    monkeypatch.setattr(dw, "record_douyin_click", fake_click)
+    monkeypatch.setattr(dw, "get_douyin_today_count", fake_today)
+
+    w, vlm, _, _ = make_worker(state_seq=["comments"])
+    w.account = "account_a"
+    w._detect_comment_avatars = lambda path: []
+    vlm.recognize_douyin_comments.return_value = {
+        "comments": [{"username": "koi", "avatar_center": [880, 150]}],
+    }
+    w.max_iterations = 1
+    w._run()
+
+    assert seen["dedup"] == "account_a"
+    assert seen["click"] == "account_a"
+    assert seen["today"] == "account_a"
+
+

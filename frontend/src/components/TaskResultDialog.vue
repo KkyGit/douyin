@@ -17,21 +17,20 @@ const dialogVisible = computed({
 })
 
 const isSuccess = computed(() => props.status?.state === 'completed')
-const title = computed(() => isSuccess.value ? '投递任务完成' : '投递任务异常')
+const title = computed(() => isSuccess.value ? '私信任务完成' : '私信任务异常')
 const subTitle = computed(() => {
-  if (isSuccess.value) return '本次投递任务已圆满结束'
+  if (isSuccess.value) return '本次抖音评论私信任务已圆满结束'
   return props.status?.error || '任务运行中出现异常'
 })
 
 const stats = computed(() => {
   const s = props.status?.stats
   return [
-    { label: '扫描总数', value: s?.total_scanned ?? 0, color: '#409eff' },
-    { label: '投递成功', value: s?.total_applied ?? 0, color: '#67c23a' },
-    { label: '跳过总数', value: s?.total_skipped ?? 0, color: '#909399' },
+    { label: '点击头像', value: s?.clicked_count ?? 0, color: '#409eff' },
+    { label: '发送私信', value: s?.sent_count ?? s?.total_applied ?? 0, color: '#67c23a' },
     { label: '去重跳过', value: s?.duplicate_skipped ?? 0, color: '#e6a23c' },
-    { label: '黑名单跳过', value: s?.blacklist_skipped ?? 0, color: '#f56c6c' },
-    { label: '低分跳过', value: s?.low_score_skipped ?? 0, color: '#909399' },
+    { label: '对象不匹配', value: s?.mismatch_skipped ?? 0, color: '#f56c6c' },
+    { label: '失败跳过', value: s?.failed_skipped ?? 0, color: '#909399' },
   ]
 })
 
@@ -49,7 +48,7 @@ const duration = computed(() => {
 <template>
   <el-dialog
     v-model="dialogVisible"
-    :title="isSuccess ? '✅ 投递任务完成' : '⚠️ 投递任务异常'"
+    :title="isSuccess ? '✅ 私信任务完成' : '⚠️ 私信任务异常'"
     width="520px"
     :close-on-click-modal="false"
     align-center

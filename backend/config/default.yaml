@@ -1,136 +1,76 @@
-﻿app:
-  version: "3.3.26"
-
-scoring:
-  base_score: 50
-  threshold: 40
-  # 大方向必选关键词（第一层过滤）：职位必须包含以下任一关键词才能进入评分环节
-  required_keywords:
-  - 算法
-  - AI
-  - 机器学习
-  - 深度学习
-  - NLP
-  - 大模型
-  - LLM
-  positive_keywords:
-  - keyword: NLP
-    weight: 10
-    mode: boost
-  - keyword: 大模型
-    weight: 9
-    mode: boost
-  - keyword: LLM
-    weight: 9
-    mode: boost
-  - keyword: RAG
-    weight: 8
-    mode: boost
-  - keyword: Agent
-    weight: 8
-    mode: boost
-  - keyword: 智能体
-    weight: 7
-    mode: boost
-  - keyword: LangChain
-    weight: 6
-    mode: boost
-  - keyword: Transformer
-    weight: 6
-    mode: boost
-  - keyword: 微调
-    weight: 5
-    mode: boost
-  - keyword: LoRA
-    weight: 5
-    mode: boost
-  negative_keywords:
-  - keyword: CV
-    weight: 1
-    mode: exclude
-  - keyword: 计算机视觉
-    weight: -10
-    mode: penalty
-  - keyword: 图像处理
-    weight: -8
-    mode: penalty
-  - keyword: 目标检测
-    weight: -8
-    mode: penalty
-  - keyword: 机器视觉
-    weight: -8
-    mode: penalty
-  - keyword: 嵌入式
-    weight: -8
-    mode: penalty
-delivery:
-  daily_limit: 100
-  max_daily_limit: 150
-  dedup_days: 3
-  batch_size: 20
-  batch_interval_min: 30
-  batch_interval_max: 60
-  salary_min: 0        # 期望最低薪资(K)，0表示不限；职位最高薪资低于此值则跳过
-  salary_max: 999      # 期望最高薪资(K)，999表示不限；职位最低薪资高于此值则跳过
-  include_headhunter: true   # 是否投递猎头职位；false 时猎头职位直接跳过
-  include_agent: true        # 是否投递「代招」职位；false 时代招职位直接跳过
-  preferred_locations: []   # 期望地区（最多3项），每项 [省, 市] 或 [省, 市, 区]；空 = 不限城市
-presets:
-  nlp_focus:
-    name: NLP/大模型方向
-    description: 侧重NLP、大模型、RAG、Agent，弱化CV/视觉
-    positive:
-    - keyword: NLP
-      weight: 10
-    - keyword: 大模型
-      weight: 9
-    - keyword: LLM
-      weight: 9
-    - keyword: RAG
-      weight: 8
-    - keyword: Agent
-      weight: 8
-    - keyword: 智能体
-      weight: 7
-    - keyword: LangChain
-      weight: 6
-    - keyword: Transformer
-      weight: 6
-    - keyword: 微调
-      weight: 5
-    negative:
-    - keyword: 计算机视觉
-      weight: -8
-      mode: penalty
-    - keyword: CV
-      weight: 0
-      mode: exclude
-    - keyword: 图像处理
-      weight: -6
-      mode: penalty
-    - keyword: 目标检测
-      weight: -6
-      mode: penalty
-  algorithm_general:
-    name: 算法通用方向
-    description: 不设强偏好，仅排除明显不匹配的
-    positive:
-    - keyword: 算法
-      weight: 5
-    - keyword: AI
-      weight: 4
-    negative: []
-  fullstack:
-    name: 全栈方向
-    description: 算法+工程均可
-    positive:
-    - keyword: 全栈
-      weight: 8
-    - keyword: Python
-      weight: 5
-    - keyword: Vue
-      weight: 4
-    - keyword: Node
-      weight: 4
-    negative: []
-
+app:
+  version: 3.3.26
+douyin:
+  message: 你好
+  search_keyword: 单身奶爸
+  daily_limit: 150
+  dedup_days: 30
+  max_iterations: 100
+  click_jitter: 3
+  click_delay: 0.06
+  front_throttle: 1.2
+  scroll_clicks: 7
+  users_per_video: 5
+  next_video_scroll_clicks: 1
+  cycle_enabled: true
+  cycle_min_seconds: 30
+  cycle_max_seconds: 40
+  wait:
+    after_click: 1.5
+    after_open_comments: 2
+    after_avatar: 2.5
+    after_private_msg: 2.5
+    after_send: 0.7
+    after_next_video: 1
+    inbox_settle: 2.2
+  intent_keywords: []
+  exclude_intent_keywords: []
+  intent_match_mode: any
+  templates:
+  - name: 截流话术1
+    text: 你好
+  template_strategy: round_robin
+  profile_filter:
+    works_enabled: false
+    works_min: 20
+    following_enabled: false
+    following_min: 200
+    followers_enabled: false
+    followers_min: 100
+    likes_enabled: false
+    likes_min: 100
+    douyin_id_enabled: false
+    douyin_id_min_len: 9
+    video_date_enabled: true
+    video_date_min: '2026-12-01'
+  crop:
+    profile_works:
+    - 0
+    - 0.28
+    - 0.55
+    - 0.85
+    video_date:
+    - 0
+    - 0.9
+    - 0.4
+    - 1
+    comment_panel:
+    - 0.7
+    - 0
+    - 1
+    - 1
+    profile_top:
+    - 0
+    - 0
+    - 1
+    - 0.28
+    dm_panel:
+    - 0.7
+    - 0
+    - 1
+    - 1
+    feed_actions:
+    - 0.9
+    - 0.35
+    - 1
+    - 0.85

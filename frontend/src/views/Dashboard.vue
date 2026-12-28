@@ -1,43 +1,69 @@
 <script setup lang="ts">
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import {
   VideoPlay,
+  VideoPause,
   Setting,
   Refresh,
-  Search,
-  Promotion,
+  Pointer,
+  ChatDotRound,
   CircleClose,
-  Warning,
+  Filter,
+  CircleCheck,
 } from '@element-plus/icons-vue'
 import StatCard from '@/components/StatCard.vue'
 import StartConfirmDialog from '@/components/StartConfirmDialog.vue'
 import { getTodayStats } from '@/api/stats'
-import type { DailyStats, TaskState } from '@/api/types'
+import type { DouyinTodayStats, TaskState } from '@/api/types'
+import { useAccountStore } from '@/stores/account'
 import { useConfigStore } from '@/stores/config'
 import { useTaskStore } from '@/stores/task'
 
 const router = useRouter()
+const accountStore = useAccountStore()
 const configStore = useConfigStore()
 const taskStore = useTaskStore()
 
-const stats = ref<DailyStats | null>(null)
+const stats = ref<DouyinTodayStats | null>(null)
 const statsLoading = ref(false)
 const showStartConfirm = ref(false)
+// 默认取后台配置的搜索关键词；用户手动改过则以输入值为准（清空则不检索）
+const keywordOverride = ref<string | null>(null)
+const searchKeyword = computed({
+  get: () => keywordOverride.value ?? configStore.config?.douyin.search_keyword ?? '单身奶爸',
+  set: (v: string) => { keywordOverride.value = v },
+})
 
 const showTaskBrief = computed(() => {
   const s = taskStore.status
   return !!s && s.state !== 'idle'
 })
 
-const appliedCount = computed(() => taskStore.status?.stats?.total_applied ?? 0)
+const sentCount = computed(() => {
+  const s = taskStore.status?.stats
+  return s ? (s.sent_count ?? s.total_applied ?? 0) : 0
+})
+
+const profileFilterSummary = computed(() => {
+  const pf = configStore.config?.douyin.profile_filter
+  if (!pf) return '全部关闭'
+  const enabled = [
+    pf.works_enabled ? '作品' : '',
+    pf.following_enabled ? '关注' : '',
+    pf.followers_enabled ? '粉丝' : '',
+    pf.likes_enabled ? '获赞' : '',
+    pf.douyin_id_enabled ? '抖音号' : '',
+    pf.video_date_enabled ? '作品日期' : '',
+  ].filter(Boolean)
+  return enabled.length ? `已开启：${enabled.join('、')}` : '全部关闭'
+})
 
 const progressPercent = computed(() => {
-  const applied = appliedCount.value
-  const limit = configStore.config?.delivery.daily_limit ?? 80
+  const limit = configStore.config?.douyin.daily_limit ?? 80
   if (limit <= 0) return 0
-  return Math.min(100, Math.round((applied / limit) * 100))
+  return Math.min(100, Math.round((sentCount.value / limit) * 100))
 })
 
 const taskStateTagType = computed<'success' | 'warning' | 'danger' | 'info'>(() => {
@@ -73,9 +99,10 @@ const progressStatus = computed<'success' | 'exception' | undefined>(() => {
 })
 
 async function loadStats() {
+  if (!accountStore.account) return
   statsLoading.value = true
   try {
-    stats.value = await getTodayStats()
+    stats.value = await getTodayStats(accountStore.account)
   } catch (e) {
     ElMessage.error((e as Error)?.message || '加载今日统计失败')
   } finally {
@@ -92,32 +119,74 @@ async function handleLoadConfig() {
   }
 }
 
-async function gotoMonitor() {
-  // 任务已在运行 → 直接跳转查看
+async function handleQuickStart() {
   if (taskStore.isRunning) {
-    router.push('/monitor')
+    ElMessage.info('任务正在运行中，可点击旁边的「停止任务」按钮')
     return
   }
-  // 弹出确认弹窗，用户确认后再启动
+  if (!accountStore.account) {
+    ElMessage.warning('请先在右上角选择当前账号后再启动')
+    accountStore.requestSelect()
+    return
+  }
   showStartConfirm.value = true
 }
 
 async function handleStartConfirm() {
-  const ok = await taskStore.startTask({ dry_run: false, max_iterations: 100 })
+  if (!accountStore.account) {
+    ElMessage.warning('请先在右上角选择当前账号后再启动')
+    accountStore.requestSelect()
+    return
+  }
+  const ok = await taskStore.startTask({
+    dry_run: false,
+    max_iterations: configStore.config?.douyin.max_iterations,
+    search_keyword: searchKeyword.value,
+    account: accountStore.account,
+  })
   if (ok) {
-    ElMessage.success('投递任务已启动')
+    ElMessage.success('抖音评论私信任务已启动，已留在控制台')
+    await loadStats()
   } else {
     ElMessage.error(taskStore.error || '启动失败')
   }
-  router.push('/monitor')
 }
+
+async function handleStop() {
+  const ok = await taskStore.stopTask()
+  if (ok) {
+    ElMessage.success('停止请求已发送')
+  } else {
+    ElMessage.error(taskStore.error || '停止失败')
+  }
+}
+
+watch(
+  () => accountStore.account,
+  () => loadStats(),
+)
+
+watch(
+  () => taskStore.isRunning,
+  async (newVal, oldVal) => {
+    if (oldVal && !newVal) {
+      taskStore.stopPolling()
+      await loadStats()
+      if (taskStore.status?.state === 'failed') {
+        ElMessage.error('任务失败：' + (taskStore.status?.error || '未知错误'))
+      } else if (taskStore.status?.state === 'completed') {
+        ElMessage.success('任务已完成')
+      }
+    }
+  },
+)
 
 function gotoConfig() {
   router.push('/config')
 }
 
 onMounted(() => {
-  loadStats()
+  if (accountStore.account) loadStats()
   configStore.loadConfig()
   taskStore.refreshStatus()
 })
@@ -126,76 +195,74 @@ onMounted(() => {
 <template>
   <div class="view-dashboard">
     <!-- 启动确认弹窗 -->
-    <StartConfirmDialog
-      v-model="showStartConfirm"
-      @confirm="handleStartConfirm"
-    />
+    <StartConfirmDialog v-model="showStartConfirm" @confirm="handleStartConfirm" />
 
-    <!-- 1. 今日统计行：4 个 StatCard -->
+    <!-- 今日统计：按账号过滤，按「筛选 → 执行 → 转化」漏斗排列 -->
     <el-row :gutter="16" class="dashboard-row">
       <el-col :xs="24" :sm="12" :md="6">
         <StatCard
-          title="今日扫描"
-          :value="stats?.total_scanned ?? 0"
-          :icon="Search"
+          title="扫描评论"
+          :value="stats?.scanned_count ?? 0"
+          :icon="Refresh"
           color="#409eff"
+          suffix="条"
+          :loading="statsLoading"
+        />
+      </el-col>
+      <el-col :xs="24" :sm="12" :md="6">
+        <StatCard
+          title="意向跳过"
+          :value="stats?.intent_skipped ?? 0"
+          :icon="Filter"
+          color="#e6a23c"
           suffix="个"
           :loading="statsLoading"
         />
       </el-col>
       <el-col :xs="24" :sm="12" :md="6">
         <StatCard
-          title="今日投递"
-          :value="stats?.total_applied ?? 0"
-          :icon="Promotion"
-          color="#67c23a"
-          suffix="个"
-          :loading="statsLoading"
-        />
-      </el-col>
-      <el-col :xs="24" :sm="12" :md="6">
-        <StatCard
-          title="今日跳过"
-          :value="stats?.total_skipped ?? 0"
+          title="主页身份跳过"
+          :value="stats?.profile_filter_skipped ?? 0"
           :icon="CircleClose"
-          color="#909399"
+          color="#f56c6c"
           suffix="个"
           :loading="statsLoading"
         />
       </el-col>
       <el-col :xs="24" :sm="12" :md="6">
         <StatCard
-          title="黑名单过滤"
-          :value="stats?.blacklist_skipped ?? 0"
-          :icon="Warning"
-          color="#f56c6c"
+          title="去重跳过"
+          :value="stats?.duplicate_skipped ?? 0"
+          :icon="CircleClose"
+          color="#e6a23c"
           suffix="个"
           :loading="statsLoading"
         />
       </el-col>
     </el-row>
 
-    <!-- 3. 次级统计行：3 个 StatCard -->
     <el-row :gutter="16" class="dashboard-row">
-      <el-col :xs="24" :sm="8">
+      <el-col :xs="24" :sm="12" :md="6">
         <StatCard
-          title="重复投递过滤"
-          :value="stats?.duplicate_skipped ?? 0"
-          color="#e6a23c"
-          suffix="个"
+          title="点击头像"
+          :value="stats?.clicked_count ?? 0"
+          :icon="Pointer"
+          color="#409eff"
+          suffix="次"
           :loading="statsLoading"
         />
       </el-col>
-      <el-col :xs="24" :sm="8">
+      <el-col :xs="24" :sm="12" :md="6">
         <StatCard
-          title="低分跳过"
-          :value="stats?.low_score_skipped ?? 0"
-          color="#909399"
-          suffix="个"
+          title="已发私信"
+          :value="stats?.sent_count ?? 0"
+          :icon="ChatDotRound"
+          color="#67c23a"
+          :suffix="`条 / ${stats?.daily_limit ?? 0}`"
           :loading="statsLoading"
         />
       </el-col>
-      <el-col :xs="24" :sm="8">
+      <el-col :xs="24" :sm="12" :md="6">
         <StatCard
           title="上限达成"
           :value="stats?.limit_reached ? '已达到' : '未达到'"
@@ -203,9 +270,19 @@ onMounted(() => {
           :loading="statsLoading"
         />
       </el-col>
+      <el-col :xs="24" :sm="12" :md="6">
+        <StatCard
+          title="截流转化"
+          :value="`${stats?.replied_count ?? 0}/${stats?.converted_count ?? 0}`"
+          :icon="CircleCheck"
+          color="#67c23a"
+          suffix="回复/转化"
+          :loading="statsLoading"
+        />
+      </el-col>
     </el-row>
 
-    <!-- 4. 快捷操作 + 配置摘要 -->
+    <!-- 3. 快捷操作 + 配置摘要 -->
     <el-row :gutter="16" class="dashboard-row">
       <el-col :xs="24" :md="12">
         <el-card shadow="hover">
@@ -223,11 +300,35 @@ onMounted(() => {
             </div>
           </template>
           <div class="quick-actions">
-            <el-button type="success" size="large" :icon="VideoPlay" @click="gotoMonitor">
-              一键启动投递
-            </el-button>
+            <el-input
+              v-model="searchKeyword"
+              style="width: 170px"
+              placeholder="搜索关键词（留空不检索）"
+              clearable
+            />
+            <div class="quick-actions__control">
+              <el-button
+                type="success"
+                size="large"
+                :icon="VideoPlay"
+                :disabled="taskStore.isRunning || taskStore.starting"
+                @click="handleQuickStart"
+              >
+                一键启动私信
+              </el-button>
+              <el-button
+                type="danger"
+                size="large"
+                :icon="VideoPause"
+                :loading="taskStore.stopping"
+                :disabled="!taskStore.isRunning || taskStore.stopping"
+                @click="handleStop"
+              >
+                停止任务
+              </el-button>
+            </div>
             <el-button size="large" :icon="Setting" @click="gotoConfig">
-              编辑投递配置
+              运行配置
             </el-button>
           </div>
         </el-card>
@@ -250,14 +351,20 @@ onMounted(() => {
             </div>
           </template>
           <el-descriptions v-if="configStore.config" :column="1" border>
-            <el-descriptions-item label="评分阈值">
-              {{ configStore.config.scoring.threshold }}
+            <el-descriptions-item label="话术模板">
+              {{ configStore.config.douyin.templates?.length || 0 }} 条（{{ configStore.config.douyin.templates?.[0]?.text || '-' }}）
             </el-descriptions-item>
-            <el-descriptions-item label="每日上限">
-              {{ configStore.config.delivery.daily_limit }} 个
+            <el-descriptions-item label="每日私信上限">
+              {{ configStore.config.douyin.daily_limit }} 条
             </el-descriptions-item>
             <el-descriptions-item label="去重天数">
-              {{ configStore.config.delivery.dedup_days }} 天
+              {{ configStore.config.douyin.dedup_days }} 天
+            </el-descriptions-item>
+            <el-descriptions-item label="滚动步数">
+              {{ configStore.config.douyin.scroll_clicks }} 次
+            </el-descriptions-item>
+            <el-descriptions-item label="主页身份筛选">
+              {{ profileFilterSummary }}
             </el-descriptions-item>
           </el-descriptions>
           <div v-else class="config-empty">
@@ -274,22 +381,21 @@ onMounted(() => {
       </el-col>
     </el-row>
 
-    <!-- 5. 任务状态简报 -->
+    <!-- 4. 任务状态简报 -->
     <el-row v-if="showTaskBrief" :gutter="16" class="dashboard-row">
       <el-col :span="24">
         <el-card shadow="hover">
           <template #header>
             <div class="card-header">
               <span class="card-header__title">任务状态简报</span>
-              <el-button text type="primary" @click="gotoMonitor">查看详情</el-button>
             </div>
           </template>
           <div class="task-brief">
             <div class="task-brief__row">
               <span class="task-brief__label">当前状态：</span>
               <el-tag :type="taskStateTagType">{{ taskStateText }}</el-tag>
-              <span class="task-brief__label task-brief__label--ml">已投递：</span>
-              <span class="task-brief__value">{{ appliedCount }} 个</span>
+              <span class="task-brief__label task-brief__label--ml">已发私信：</span>
+              <span class="task-brief__value">{{ sentCount }} 条</span>
             </div>
             <el-progress
               :percentage="progressPercent"
@@ -329,9 +435,12 @@ onMounted(() => {
   display: flex;
   gap: 12px;
   flex-wrap: wrap;
+  align-items: center;
 }
-.quick-actions__hint {
-  margin-top: 12px;
+.quick-actions__control {
+  display: flex;
+  gap: 8px;
+  align-items: center;
 }
 .config-empty {
   display: flex;

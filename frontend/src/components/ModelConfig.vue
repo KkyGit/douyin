@@ -251,7 +251,7 @@ onMounted(() => {
           :closable="false"
           show-icon
           title="视觉识别已禁用"
-          description="将使用纯模板匹配识别职位，准确率较低。建议启用 Ollama 本地模式。"
+          description="将使用纯模板匹配识别评论头像与按钮，准确率较低。建议启用 Ollama 本地模式。"
         />
       </el-form>
 
@@ -326,8 +326,8 @@ onMounted(() => {
         :closable="false"
         show-icon
         style="margin-bottom: 12px"
-        title="OCR 用于精确定位按钮坐标"
-        description="VLM(qwen3-vl:4b) 语义理解正确但像素坐标不准，OCR 可精确定位「立即沟通」「现在沟通」等按钮文字，大幅提升点击命中率。"
+        title="OCR 用于辅助识别昵称与按钮坐标"
+        description="VLM(qwen3-vl:4b) 语义理解正确但像素坐标不准，OCR 可辅助识别评论昵称与「私信」「发消息」等按钮文字，提升点击命中率。"
       />
 
       <el-form label-width="120px" label-position="right">
