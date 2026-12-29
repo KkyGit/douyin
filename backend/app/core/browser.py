@@ -228,6 +228,9 @@ class BrowserController:
         # 而非截屏幕再裁剪（否则会截到挡在前面的 IDE/浏览器窗口）。
         img = plat.grab_window_direct(hwnd, str(shot_path))
         raw_w, raw_h = img.width, img.height
+        if raw_h < 200:
+            logger.warning("抖音窗口截图高度仅 %dpx（%dx%d），窗口可能被最小化，请先还原并最大化",
+                           raw_h, raw_w, raw_h)
         # 等比缩放到标定基准宽度（如 1920 宽屏 → 3024），让像素检测跨分辨率通用
         if raw_w > 0 and abs(raw_w - _CANONICAL_WIDTH) > 20:
             from PIL import Image

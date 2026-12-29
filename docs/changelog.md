@@ -75,6 +75,8 @@
   涉及：`api/stats.py` `frontend/src/api/stats.ts` `frontend/src/views/Dashboard.vue` `frontend/src/views/History.vue` `frontend/src/stores/account.ts` `frontend/src/layouts/MainLayout.vue` `tests/test_douyin_stats.py`(新增 1 例)
 - **[多机] 主机/从机视图区分（ROLE=host）**：主电脑 `.env.local` 设 `ROLE=host` 后 `/api/health` 返回 `role=host`，顶栏显示「主机汇总」并展示全账号汇总表；从机不设 ROLE 显示「从机视图」，只展示本机今日用过的账号明细与「今日登了几个账号」（按日期记在浏览器 localStorage，任务启动时记录），不显示其他机器的全账号数据。无需 `machine_id`、不改库表。
   涉及：`api/router.py` `frontend/src/stores/system.ts`(新增) `frontend/src/stores/account.ts` `frontend/src/layouts/MainLayout.vue` `frontend/src/views/Dashboard.vue` `frontend/src/views/Monitor.vue` `.env.example` `README.md` `docs/新机迁移清单.md` `tests/test_douyin_stats.py`(新增 1 例)
+- **[自检/窗口] 从机窗口最小化被误报成「回退 VLM」**：从机自检返回窗口矩形 `[0,-44,1920,0]`（高 44px）、归一化截图 `3024x69`、所有像素检测全灭，实际是抖音窗口最小化只截到标题栏窄条。修复：Win32 `is_frontmost` 用 `IsIconic` 排除最小化窗口，使 `bring_to_front` 执行 `SW_RESTORE/SW_MAXIMIZE`；自检先尝试前置窗口并输出 `window_health` 与「窗口高度异常/可能最小化」明确提示；截图高度 <200px 时写 WARNING 日志。
+  涉及：`core/platform.py` `api/calibration.py` `core/browser.py` `tests/test_screen_adaptation.py`(新增 1 例、改 1 例)
   涉及：`frontend/src/layouts/MainLayout.vue` `frontend/src/stores/account.ts` `README.md` `docs/新机迁移清单.md`
 
 ## v3.3.26 (2026-08-27)

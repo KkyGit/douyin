@@ -116,6 +116,9 @@ class _Win32Backend:
     def is_frontmost(self, wid: int) -> bool:
         import win32gui
         try:
+            # 最小化窗口即使 id 仍是前台也不算可用，交给 bring_to_front 执行 SW_RESTORE
+            if win32gui.IsIconic(wid):
+                return False
             return win32gui.GetForegroundWindow() == wid
         except Exception:
             return False

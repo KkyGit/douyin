@@ -21,8 +21,9 @@ logger = get_logger(__name__)
 
 @router.post("/check")
 def check_calibration() -> dict:
-    """截取当前抖音窗口并输出关键像素检测命中报告（不点击、不影响正在进行的任务）"""
+    """截取当前抖音窗口并输出关键像素检测命中报告（不点击；必要时还原最小化的窗口）"""
     browser = BrowserController()
+    browser.bring_douyin_to_front()
     shot = browser.take_douyin_screenshot(filename="dy_calibration.png")
     if not shot or not Path(shot).exists():
         return {"ok": False, "error": "未找到抖音窗口或截图失败，请确认抖音已打开且窗口未最小化"}
@@ -56,7 +57,15 @@ def check_calibration() -> dict:
         "dm_input_send_detected": dm_input_send is not None,
         "send_failure_exclamation": bool(fail_excl),
     }
+    rect = browser.get_douyin_window_rect()
+    rect_h = (rect[3] - rect[1]) if rect else 0
+    window_health = "normal" if h >= 500 and rect_h >= 400 else "minimized_or_abnormal"
     hints: list[str] = []
+    if window_health != "normal":
+        hints.append(
+            f"窗口高度异常（窗口矩形 {list(rect) if rect else None}，归一化截图 {w}x{h}）："
+            "抖音窗口很可能被最小化，请先点任务栏抖音图标还原并最大化后重新自检"
+        )
     if w != _CANONICAL_WIDTH:
         hints.append(f"截图已等比归一化到 {w}px（基准 {_CANONICAL_WIDTH}px），坐标会自动换算")
     if state == "comments" and not avatars:
@@ -75,6 +84,7 @@ def check_calibration() -> dict:
         "screenshot_size": [w, h],
         "canonical_width": _CANONICAL_WIDTH,
         "coordinate_scale": browser._calibrated_scale,
+        "window_health": window_health,
         "detections": detections,
         "hints": hints,
     }
