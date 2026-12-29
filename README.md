@@ -125,7 +125,7 @@ douyin:
 
 ## 账号维度隔离（为矩阵预留）
 
-启动任务前必须填写「账号标识」（如 `account_a`），前端顶栏既可从预设 A~D 快选，也可**手动输入任意账号名**（建议与本机登录的抖音号对应，输入后自动记在本地浏览器，刷新不丢）；该标识会写入 `douyin_click_events.account` 与 `douyin_messages.account`（老库自动迁移补列）：
+启动任务前必须在前端顶栏**手动填写「当前账号」**（任意账号名，无预设下拉，建议与本机登录的抖音号对应；输入后回车或失焦生效，自动记在本地浏览器，刷新不丢），如 `account_a`；该标识会写入 `douyin_click_events.account` 与 `douyin_messages.account`（老库自动迁移补列）：
 
 - 去重按账号隔离：`is_douyin_user_messaged_recently(username, days, account=...)` 只查该账号 `N` 天内的发送记录，昵称模糊匹配保持不变。因此 A 账号私信过的用户，B 账号仍可正常触达。
 - 今日上限按账号隔离：`daily_limit` 只统计当前账号的 `sent` 记录，不会多账号共享额度。

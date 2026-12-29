@@ -23,13 +23,21 @@ const taskStore = useTaskStore()
 
 const activeMenu = computed(() => route.path)
 const appVersion = ref('')
-const accountSelectRef = ref<{ focus?: () => void; toggleMenu?: () => void } | null>(null)
+const accountInputRef = ref<{ focus?: () => void; select?: () => void } | null>(null)
+const accountInput = ref(accountStore.account)
 
 watch(
   () => accountStore.selectRequest,
   () => {
-    accountSelectRef.value?.focus?.()
-    accountSelectRef.value?.toggleMenu?.()
+    accountInputRef.value?.focus?.()
+    accountInputRef.value?.select?.()
+  },
+)
+
+watch(
+  () => accountStore.account,
+  (value) => {
+    accountInput.value = value
   },
 )
 
@@ -58,7 +66,13 @@ function handleSelect(index: string) {
   if (index !== route.path) router.push(index)
 }
 
-function handleAccountChange(value: string) {
+function commitAccount() {
+  const value = accountInput.value.trim()
+  if (!value) {
+    accountInput.value = accountStore.account
+    return
+  }
+  if (value === accountStore.account) return
   if (accountStore.switchAccount(value)) {
     ElMessage.success(`已切换至 ${accountStore.account}`)
   }
@@ -125,27 +139,16 @@ function handleAccountChange(value: string) {
         <span class="page-title">{{ pageTitle }}</span>
         <div class="header-account">
           <span class="header-account__label">当前账号</span>
-          <el-select
-            ref="accountSelectRef"
-            :model-value="accountStore.account"
+          <el-input
+            ref="accountInputRef"
+            v-model="accountInput"
             :prefix-icon="User"
-            placeholder="选择或输入账号"
-            filterable
-            allow-create
-            default-first-option
-            :reserve-keyword="false"
-            no-match-text="按回车使用输入的新账号"
+            placeholder="输入当前账号，回车生效"
             size="small"
             class="header-account__select"
-            @change="handleAccountChange"
-          >
-            <el-option
-              v-for="item in accountStore.accounts"
-              :key="item.value"
-              :label="item.label"
-              :value="item.value"
-            />
-          </el-select>
+            @keyup.enter="commitAccount"
+            @blur="commitAccount"
+          />
         </div>
       </el-header>
       <el-main class="main-content">

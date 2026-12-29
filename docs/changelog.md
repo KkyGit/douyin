@@ -70,7 +70,7 @@
   涉及：`docker-compose.yml`(新增) `.env.example`(新增) `models/database.py` `api/sync.py` `start_server.sh` `start_server.ps1` `requirements.txt` `README.md` `docs/新机迁移清单.md` `tests/test_center_db.py`(新增 4 例)
 - **[文档] 迁移清单补充运维与多机口径**：补主机固定 IP / Docker 开机自启 / 主机不休眠 / 5432 端口冲突改映射 / pg_dump 备份恢复；明确前端关键词配置优先级、`account` 与抖音登录账号一一对应、同账号跨机共享去重、各机时区统一 `Asia/Shanghai`、从机连通性验证需先 `cd backend`。
   涉及：`README.md` `docs/新机迁移清单.md`
-- **[多机/前端] 当前账号支持手动输入并记住**：原顶栏账号写死 `account_a`~`account_d` 四项且不持久化，多机各自登录自己的抖音号时受限、刷新即丢。修复：`MainLayout.vue` 的 `el-select` 开启 `allow-create` / `default-first-option`，保留 A~D 快捷候选并可手输任意账号；`account.ts` 将当前账号写入 `localStorage` 自动恢复。后端与库表本就接受任意字符串，无需改动。
+- **[多机/前端] 当前账号改为纯手动输入并记住**：原顶栏账号写死 `account_a`~`account_d` 下拉且不持久化，多机各自登录自己的抖音号时受限、刷新即丢。修复：`MainLayout.vue` 顶栏改为 `el-input`（无下拉，回车/失焦生效，缺账号时自动聚焦全选），`account.ts` 移除预设枚举并将当前账号写入 `localStorage` 自动恢复。后端与库表本就接受任意字符串，无需改动。
   涉及：`frontend/src/layouts/MainLayout.vue` `frontend/src/stores/account.ts` `README.md` `docs/新机迁移清单.md`
 
 ## v3.3.26 (2026-08-27)

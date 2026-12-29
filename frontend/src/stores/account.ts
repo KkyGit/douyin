@@ -1,14 +1,7 @@
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
 
-// 快捷候选账号；顶栏支持手动输入任意账号名（多机各自登录自己的抖音号）
-export const ACCOUNT_OPTIONS: ReadonlyArray<{ label: string; value: string }> = [
-  { label: '账号 A（account_a）', value: 'account_a' },
-  { label: '账号 B（account_b）', value: 'account_b' },
-  { label: '账号 C（account_c）', value: 'account_c' },
-  { label: '账号 D（account_d）', value: 'account_d' },
-]
-
+// 顶栏纯手工输入当前账号（多机各自登录自己的抖音号），无预设下拉
 const ACCOUNT_STORAGE_KEY = 'douyin_dm_account'
 
 function loadSavedAccount(): string {
@@ -20,7 +13,6 @@ function loadSavedAccount(): string {
 }
 
 export const useAccountStore = defineStore('account', () => {
-  const accounts = ref([...ACCOUNT_OPTIONS])
   const account = ref(loadSavedAccount())
   const confirmed = ref(Boolean(account.value))
   // 启动前校验未选账号时递增，通知顶栏展开账号下拉
@@ -44,7 +36,6 @@ export const useAccountStore = defineStore('account', () => {
   }
 
   return {
-    accounts,
     account,
     confirmed,
     selectRequest,
