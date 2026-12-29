@@ -27,6 +27,8 @@ logger = get_logger(__name__)
 # 状态检测不返回坐标，可缩放输入图以降低视觉 token 编码耗时
 # （3024x1654 整图约 12s，缩到 1512 宽约 2.5s；弹窗/验证码文字仍清晰可辨）
 STATE_DETECT_MAX_WIDTH = 1512
+# 评论区裁剪图文字密集，限制宽度减少远端多模态长尾耗时
+COMMENTS_MAX_WIDTH = 1200
 
 
 # ----------------- 抖音电脑版 Prompt -----------------
@@ -57,11 +59,37 @@ _PROMPT_DOUYIN_COMMENTS = """分析这张抖音评论区截图，从上到下识
   ]
 }
 要求：
-- 只识别评论区里带头像的普通用户评论，忽略「作者」置顶标签、广告、空白占位
-- avatar_center 是该条评论左侧圆形头像的中心像素坐标 [x, y]（图片左上角为原点）
+- 只识别评论区里带头像的普通用户评论，包括点击「展开N条回复 / 展开更多」后显示出来的缩进回复；忽略「作者」置顶标签、广告、空白占位
+- avatar_center 是该条评论或回复左侧圆形头像的中心像素坐标 [x, y]（图片左上角为原点；缩进回复的头像更靠右，按实际看到的头像位置填写）
 - comment_text 是该用户评论的正文内容；识别不到时留空字符串 ""
 - 按评论从上到下的顺序输出
 - 昵称识别不准时按看到的原样返回，识别不到头像的条目跳过
+只返回JSON，不要其他文字。"""
+
+# 在私信「消息」列表里定位指定用户的会话行（避免盲点第一行误发旧会话）
+_PROMPT_DOUYIN_FIND_CONVERSATION = """分析这张抖音私信会话列表截图（只包含会话行，没有顶部搜索框），从上到下读取每条会话的昵称，找到昵称为「{target}」的那条会话，返回JSON：
+{{
+  "found": true/false,
+  "center": [x, y]
+}}
+要求：
+- 允许少量 OCR 噪音与表情符号差异，但必须是同一用户；不要拿相近昵称的其它会话充数
+- center 是该会话昵称文字所在的整行中心像素坐标 [x, y]（以本图左上角为原点）
+- 不要返回顶部搜索框、标题栏或空白区域
+- 列表里还没有「{target}」时 found 设为 false，center 为 null，不要猜位置
+只返回JSON，不要其他文字。"""
+
+# 识别视频左下角播放/暂停按钮状态（防止自动连播轮播切走当前视频）
+_PROMPT_DOUYIN_PLAY_STATE = """分析这张抖音视频播放器底部控制栏的截图，只返回JSON：
+{
+  "playing": true/false,
+  "button_center": [x, y]
+}
+字段说明：
+- 左下角显示「暂停」图标（两条竖杠 ❚❚）说明视频正在播放，playing 为 true
+- 显示「播放」图标（向右三角形 ▶）说明视频已暂停，playing 为 false
+- button_center 是该播放/暂停按钮中心的像素坐标 [x, y]（以本图左上角为原点）
+- 看不清图标时 button_center 为 null
 只返回JSON，不要其他文字。"""
 
 # 识别个人主页顶部的身份信息，用于排除同行/营销号
@@ -118,6 +146,8 @@ class VLMEngine:
         self.config: dict = config
         self.timeout: int = int(config.get("timeout", 30))
         self.max_retries: int = int(config.get("max_retries", 2))
+        # 由 worker 注入停止检查：远端超时重试期间也要能立刻响应「停止任务」
+        self.stop_check = None
 
         if self.mode not in ("ollama", "remote", "disabled"):
             logger.warning("未知 VLM 模式 %s，降级为 disabled", self.mode)
@@ -159,7 +189,9 @@ class VLMEngine:
         """
         if self.mode == "disabled":
             return {"comments": [], "error": "VLM disabled"}
-        result = self._call_with_retry(screenshot_path, _PROMPT_DOUYIN_COMMENTS)
+        result = self._call_with_retry(
+            screenshot_path, _PROMPT_DOUYIN_COMMENTS, max_width=COMMENTS_MAX_WIDTH
+        )
         if isinstance(result, dict) and isinstance(result.get("comments"), list):
             # 过滤非法项：必须是 dict 且带二元坐标；comment_text 识别不到留空，不过滤
             kept: list[dict] = []
@@ -316,6 +348,104 @@ class VLMEngine:
 
         return result
 
+    def find_douyin_conversation(
+        self,
+        screenshot_path: str | Path,
+        target_username: str,
+        crop_ratio: tuple[float, float, float, float] = (0.7, 0.0, 1.0, 1.0),
+    ) -> dict:
+        """在私信消息列表中定位目标用户的会话行（坐标为全图坐标）
+
+        Returns:
+            {"found": bool, "center": [x, y] | None}  失败含 "error"
+        """
+        if self.mode == "disabled":
+            return {"found": False, "error": "VLM disabled"}
+        search_path = screenshot_path
+        crop_box = None
+        try:
+            from PIL import Image
+
+            img = Image.open(str(screenshot_path))
+            w, h = img.size
+            crop_box = (
+                int(w * crop_ratio[0]), int(h * crop_ratio[1]),
+                int(w * crop_ratio[2]), int(h * crop_ratio[3]),
+            )
+            tmp_path = str(screenshot_path).replace(".png", "_inboxcrop.png")
+            img.crop(crop_box).save(tmp_path)
+            search_path = tmp_path
+        except Exception as e:
+            logger.warning("消息列表裁剪失败，降级全图: %s", e)
+            crop_box = None
+            search_path = screenshot_path
+
+        prompt = _PROMPT_DOUYIN_FIND_CONVERSATION.format(target=target_username)
+        result = self._call_with_retry(search_path, prompt)
+        if not isinstance(result, dict):
+            return {"found": False, "error": "bad_response"}
+        if result.get("found") and isinstance(result.get("center"), (list, tuple)):
+            if len(result["center"]) == 2:
+                try:
+                    lx, ly = int(result["center"][0]), int(result["center"][1])
+                    if crop_box:
+                        lx += crop_box[0]
+                        ly += crop_box[1]
+                    return {"found": True, "center": [lx, ly]}
+                except (TypeError, ValueError):
+                    pass
+        return {"found": False, "center": None}
+
+    def detect_douyin_play_state(
+        self,
+        screenshot_path: str | Path,
+        crop_ratio: tuple[float, float, float, float] = (0.0, 0.93, 0.22, 1.0),
+    ) -> dict:
+        """识别视频左下角播放/暂停状态（像素检测不确定时的 VLM 兜底）
+
+        Returns:
+            {"playing": bool | None, "button_center": [x, y] | None}
+            button_center 已换算为全图坐标；失败含 "error"
+        """
+        if self.mode == "disabled":
+            return {"playing": None, "button_center": None, "error": "VLM disabled"}
+        search_path = screenshot_path
+        crop_box = None
+        try:
+            from PIL import Image
+
+            img = Image.open(str(screenshot_path))
+            w, h = img.size
+            crop_box = (
+                int(w * crop_ratio[0]), int(h * crop_ratio[1]),
+                int(w * crop_ratio[2]), int(h * crop_ratio[3]),
+            )
+            tmp_path = str(screenshot_path).replace(".png", "_playbar.png")
+            img.crop(crop_box).save(tmp_path)
+            search_path = tmp_path
+        except Exception as e:
+            logger.warning("播放状态裁剪失败，降级全图: %s", e)
+            crop_box = None
+            search_path = screenshot_path
+
+        result = self._call_with_retry(search_path, _PROMPT_DOUYIN_PLAY_STATE)
+        if not isinstance(result, dict):
+            return {"playing": None, "button_center": None, "error": "bad_response"}
+        playing = result.get("playing")
+        if not isinstance(playing, bool):
+            playing = None
+        center = result.get("button_center")
+        if isinstance(center, (list, tuple)) and len(center) == 2:
+            try:
+                lx, ly = int(center[0]), int(center[1])
+                if crop_box:
+                    lx += crop_box[0]
+                    ly += crop_box[1]
+                return {"playing": playing, "button_center": [lx, ly]}
+            except (TypeError, ValueError):
+                pass
+        return {"playing": playing, "button_center": None}
+
     def test_connection(self) -> dict:
         """测试当前配置的连接是否可用"""
         logger.info("VLM 连接测试开始：mode=%s", self.mode)
@@ -343,10 +473,16 @@ class VLMEngine:
         """带重试的 VLM 调用"""
         last_error: str | None = None
         for attempt in range(1, self.max_retries + 2):  # 至少调用 1 次
+            if self.stop_check and self.stop_check():
+                logger.info("收到停止请求，中止 VLM 调用/重试")
+                return {"error": "任务已停止"}
             try:
                 return self._call_vlm(image_path, prompt, max_width=max_width)
             except Exception as e:
                 last_error = str(e)
+                if self.stop_check and self.stop_check():
+                    logger.info("收到停止请求，中止 VLM 重试")
+                    return {"error": "任务已停止"}
                 logger.warning(
                     "VLM 调用失败 (第 %d/%d 次): %s",
                     attempt, self.max_retries + 1, e,

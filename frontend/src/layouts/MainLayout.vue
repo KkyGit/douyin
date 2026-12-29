@@ -7,6 +7,7 @@ import {
   Document,
   Histogram,
   HomeFilled,
+  Tickets,
 } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 import { User } from '@element-plus/icons-vue'
@@ -45,6 +46,7 @@ const pageTitles = computed<Record<string, string>>(() => ({
   '/': '控制台',
   '/config': '运行配置',
   '/monitor': '实时监控',
+  '/logs': '实时日志',
   '/report': '数据报表',
   '/history': '私信历史',
   '/settings': '系统设置',
@@ -93,6 +95,10 @@ function handleAccountChange(value: string) {
           <el-menu-item index="/monitor">
             <el-icon><Monitor /></el-icon>
             <span>实时监控</span>
+          </el-menu-item>
+          <el-menu-item index="/logs">
+            <el-icon><Tickets /></el-icon>
+            <span>实时日志</span>
           </el-menu-item>
         </el-menu-item-group>
 

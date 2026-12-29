@@ -31,9 +31,9 @@ load_key() {
 
 case "${1:-start}" in
   start)
-    if lsof -ti :"$PORT" >/dev/null 2>&1; then
+    if lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -t >/dev/null 2>&1; then
       echo "端口 $PORT 已被占用，当前监听进程："
-      lsof -i :"$PORT" | grep LISTEN || true
+      lsof -nP -iTCP:"$PORT" -sTCP:LISTEN || true
       echo "如需重启，请先执行: ./start_server.sh stop"
       exit 1
     fi
@@ -42,7 +42,7 @@ case "${1:-start}" in
     exec python -m uvicorn app.main:app --host 127.0.0.1 --port "$PORT"
     ;;
   stop)
-    PIDS="$(lsof -ti :"$PORT" 2>/dev/null || true)"
+    PIDS="$(lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -t 2>/dev/null || true)"
     if [ -z "$PIDS" ]; then
       echo "端口 $PORT 无监听进程"
       exit 0
@@ -50,7 +50,7 @@ case "${1:-start}" in
     echo "停止监听 $PORT 的进程: $PIDS"
     echo "$PIDS" | xargs kill
     sleep 1
-    if lsof -ti :"$PORT" >/dev/null 2>&1; then
+    if lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -t >/dev/null 2>&1; then
       echo "仍有残留，强制结束"
       echo "$PIDS" | xargs kill -9 2>/dev/null || true
     fi
@@ -58,7 +58,7 @@ case "${1:-start}" in
     ;;
   status)
     echo "监听进程："
-    lsof -i :"$PORT" 2>/dev/null | grep LISTEN || echo "  无"
+    lsof -nP -iTCP:"$PORT" -sTCP:LISTEN 2>/dev/null || echo "  无"
     echo "接口状态："
     curl -s "http://127.0.0.1:$PORT/api/task/status" || echo "  服务未响应"
     echo

@@ -1,5 +1,5 @@
 app:
-  version: 3.3.26
+  version: 3.3.27
 douyin:
   message: 你好
   search_keyword: 单身奶爸
@@ -10,9 +10,9 @@ douyin:
   click_delay: 0.06
   front_throttle: 1.2
   scroll_clicks: 7
-  users_per_video: 5
+  users_per_video: 20
   next_video_scroll_clicks: 1
-  cycle_enabled: true
+  cycle_enabled: false
   cycle_min_seconds: 30
   cycle_max_seconds: 40
   wait:
@@ -41,7 +41,7 @@ douyin:
     likes_min: 100
     douyin_id_enabled: false
     douyin_id_min_len: 9
-    video_date_enabled: true
+    video_date_enabled: false
     video_date_min: '2026-12-01'
   crop:
     profile_works:

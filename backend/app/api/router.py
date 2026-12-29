@@ -9,6 +9,7 @@ from fastapi import APIRouter
 from app.core.platform import IS_WINDOWS
 
 from app.api.config import config_router
+from app.api.logs import router as logs_router
 from app.api.model import router as model_router
 from app.api.stats import router as stats_router
 from app.api.task import router as task_router
@@ -173,3 +174,4 @@ api_router.include_router(config_router)
 api_router.include_router(task_router)
 api_router.include_router(stats_router)
 api_router.include_router(model_router)
+api_router.include_router(logs_router)

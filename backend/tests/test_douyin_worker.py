@@ -21,6 +21,14 @@ import app.core.douyin_worker as dw
 from app.core.douyin_worker import DouyinWorker
 
 
+def _draw_dm_panel_signature(draw):
+    """真实私信聊天面板的组合特征：左上角返回箭头 + 右上角标题栏 X（3024x1898）"""
+    draw.line((222, 42, 206, 56), fill=(150, 150, 150), width=4)
+    draw.line((206, 56, 222, 70), fill=(150, 150, 150), width=4)
+    draw.line((2940, 156, 2960, 176), fill=(150, 150, 150), width=4)
+    draw.line((2940, 176, 2960, 156), fill=(150, 150, 150), width=4)
+
+
 @pytest.fixture(autouse=True)
 def _no_real_db(monkeypatch):
     """默认隔离数据库写入；需要断言 DB 调用的用例覆盖即可"""
@@ -268,7 +276,7 @@ def test_dm_send_then_close_and_return_comments(monkeypatch):
 
     w, vlm, browser, _sent = make_worker(state_seq=["dm", "dm", "profile"])
     browser.take_douyin_screenshot.side_effect = [
-        str(dm_path), str(dm_path), str(profile_path),
+        str(dm_path), str(dm_path), str(dm_path), str(profile_path),
     ]
     w._pending_user = "koi"
 
@@ -360,6 +368,7 @@ def test_pixel_classifier_states_and_skip_vlm(monkeypatch):
     ddraw = ImageDraw.Draw(dm)
     ddraw.rounded_rectangle((2345, 1760, 2960, 1848), radius=40, fill=(70, 71, 80))
     ddraw.ellipse((2883, 1775, 2936, 1828), fill=(119, 70, 83))
+    _draw_dm_panel_signature(ddraw)
     dm_path = Path(td.name) / "dm.png"
     dm.save(dm_path)
 
@@ -417,6 +426,7 @@ def test_dm_send_aborts_when_recipient_mismatch(monkeypatch):
     draw = ImageDraw.Draw(img)
     draw.rounded_rectangle((2345, 1760, 2960, 1848), radius=40, fill=(70, 71, 80))
     draw.ellipse((2883, 1775, 2936, 1828), fill=(119, 70, 83))
+    _draw_dm_panel_signature(draw)
     td = tempfile.TemporaryDirectory()
     path = Path(td.name) / "dm.png"
     img.save(path)
@@ -463,6 +473,7 @@ def test_dm_send_proceeds_when_recipient_matches_or_unknown(monkeypatch):
     draw = ImageDraw.Draw(img)
     draw.rounded_rectangle((2345, 1760, 2960, 1848), radius=40, fill=(70, 71, 80))
     draw.ellipse((2883, 1775, 2936, 1828), fill=(119, 70, 83))
+    _draw_dm_panel_signature(draw)
     td = tempfile.TemporaryDirectory()
     path = Path(td.name) / "dm.png"
     img.save(path)
@@ -600,10 +611,65 @@ def test_comments_recognition_cache(monkeypatch):
     assert vlm.recognize_douyin_comments.call_count == calls_before + 2, "缓存清除后应重新识别"
 
 
-def test_dm_inbox_waits_for_settle(monkeypatch):
-    """消息列表异步加载：等 inbox_settle 秒后再点第一行（避免误点旧会话）"""
+def test_expand_collapsed_replies_before_scroll(monkeypatch):
+    """本屏候选处理完后先点「展开N条回复」，下一轮识别露出的回复用户并点头像"""
+    w, vlm, browser, _ = make_worker()
+    w._detect_comment_avatars = lambda path: []
+    vlm.recognize_douyin_comments.side_effect = [
+        {"comments": [{"username": "main", "avatar_center": [880, 150]}]},
+        {"comments": [
+            {"username": "main", "avatar_center": [880, 150]},
+            {"username": "reply", "avatar_center": [950, 320], "comment_text": "我也觉得"},
+        ]},
+    ]
+    w._processed_users.add("main")
+    vlm.find_douyin_element.side_effect = lambda shot, desc, crop_ratio=None: (
+        {"found": True, "center": [310, 480]} if "展开" in desc else {"found": False}
+    )
+    clicks, scrolls = [], []
+    w._click = lambda x, y, desc: clicks.append((x, y, desc))
+    w._scroll_comments = lambda: scrolls.append(1)
+    w._verify_state = lambda *a, **k: True
+
+    w._action_pick_commenter("/tmp/dy.png")
+    assert clicks == [(310, 480, "展开评论回复")]
+    assert scrolls == [], "有折叠回复时不应直接滚走"
+    assert w._comments_cache is None
+    assert w._pending_user == ""
+
+    w._action_pick_commenter("/tmp/dy.png")
+    assert w._pending_user == "reply"
+    assert any(c[2] == "点击头像-reply" for c in clicks)
+    assert scrolls == []
+
+
+def test_expand_link_no_change_falls_back_to_scroll(monkeypatch):
+    """展开点击后画面未变化时不死循环，回退为滚动"""
+    w, vlm, browser, _ = make_worker()
+    w._detect_comment_avatars = lambda path: []
+    vlm.recognize_douyin_comments.return_value = {
+        "comments": [{"username": "main", "avatar_center": [880, 150]}]
+    }
+    w._processed_users.add("main")
+    vlm.find_douyin_element.side_effect = lambda shot, desc, crop_ratio=None: (
+        {"found": True, "center": [310, 480]} if "展开" in desc else {"found": False}
+    )
+    clicks, scrolls = [], []
+    w._click = lambda x, y, desc: clicks.append(desc)
+    w._scroll_comments = lambda: scrolls.append(1)
+    w._note_no_progress = lambda: None
+
+    w._action_pick_commenter("/tmp/dy.png")
+    assert clicks == ["展开评论回复"]
+    assert scrolls == []
+    w._action_pick_commenter("/tmp/dy.png")
+    assert clicks == ["展开评论回复"], "同屏同一链接不应重复点击"
+    assert scrolls == [1], "应回退为滚动加载"
+
+
+def test_dm_inbox_clicks_recognized_target_row(monkeypatch):
+    """消息列表先识别目标用户的会话行再点，不盲点第一行旧会话"""
     from PIL import Image, ImageDraw
-    import time as real_time
 
     img = Image.new("RGB", (3024, 1898), (37, 38, 49))
     draw = ImageDraw.Draw(img)
@@ -616,6 +682,7 @@ def test_dm_inbox_waits_for_settle(monkeypatch):
     browser.take_douyin_screenshot.return_value = str(path)
     w._pending_user = "target"
     w.wait["inbox_settle"] = 1.2
+    vlm.find_douyin_conversation.return_value = {"found": True, "center": [2655, 620]}
     monkeypatch.setattr(dw, "record_douyin_message", lambda *a, **k: 1)
 
     slept = []
@@ -623,11 +690,34 @@ def test_dm_inbox_waits_for_settle(monkeypatch):
 
     w._run_real_iteration(1)
 
-    assert 1.2 in slept, f"应等待列表刷新: {slept}"
-    # 等待期间重新截图确认列表
-    assert browser.take_douyin_screenshot.call_count >= 1
+    assert vlm.find_douyin_conversation.call_count >= 1
     clicks = [c.args[:2] for c in w.action.click.call_args_list]
-    assert any(abs(x - 2615) <= 6 and abs(y - 400) <= 6 for x, y in clicks), clicks
+    assert any(abs(x - 2655) <= 6 and abs(y - 620) <= 6 for x, y in clicks), clicks
+    assert not any(abs(y - 400) <= 6 for _x, y in clicks), "不应点第一行旧会话"
+    td.cleanup()
+
+
+def test_dm_inbox_no_blind_click_when_target_missing(monkeypatch):
+    """消息列表里还没识别出目标用户时，一个会话都不点，等下轮重试"""
+    from PIL import Image, ImageDraw
+
+    img = Image.new("RGB", (3024, 1898), (37, 38, 49))
+    ImageDraw.Draw(img).rounded_rectangle((2346, 244, 2884, 306), radius=30, fill=(70, 71, 80))
+    td = tempfile.TemporaryDirectory()
+    path = Path(td.name) / "inbox.png"
+    img.save(path)
+
+    w, vlm, browser, _ = make_worker(state_seq=["dm"])
+    browser.take_douyin_screenshot.return_value = str(path)
+    w._pending_user = "target"
+    w.wait["inbox_settle"] = 0.8
+    vlm.find_douyin_conversation.return_value = {"found": False, "center": None}
+    monkeypatch.setattr(dw.time, "sleep", lambda s: None)
+
+    w._action_send_dm(str(path), "target")
+    assert vlm.find_douyin_conversation.call_count >= 1
+    assert w.action.click.call_count == 0, "识别不到目标会话不应盲点"
+    td.cleanup()
 
 
 def test_direct_dm_with_numeric_id_sends(monkeypatch):
@@ -638,6 +728,7 @@ def test_direct_dm_with_numeric_id_sends(monkeypatch):
     draw = ImageDraw.Draw(img)
     draw.rounded_rectangle((2345, 1760, 2960, 1848), radius=40, fill=(70, 71, 80))
     draw.ellipse((2883, 1775, 2936, 1828), fill=(119, 70, 83))
+    _draw_dm_panel_signature(draw)
     td = tempfile.TemporaryDirectory()
     path = Path(td.name) / "dm.png"
     img.save(path)
@@ -816,6 +907,7 @@ def test_send_record_carries_video_intent_template(monkeypatch):
     draw = ImageDraw.Draw(img)
     draw.rounded_rectangle((2345, 1760, 2960, 1848), radius=40, fill=(70, 71, 80))
     draw.ellipse((2883, 1775, 2936, 1828), fill=(119, 70, 83))
+    _draw_dm_panel_signature(draw)
     td = tempfile.TemporaryDirectory()
     path = Path(td.name) / "dm.png"
     img.save(path)
@@ -1329,12 +1421,29 @@ def test_has_comments_tab_both_layouts():
     assert w._has_comments_tab(arr) is False
 
 
+def test_comments_with_bright_images_not_misclassified_as_dm():
+    """评论正文带亮图压低整块暗度时，仍必须靠顶部评论红线判为 comments 而非 dm"""
+    import numpy as np
+
+    w, *_ = make_worker()
+    arr = np.full((1898, 3024, 3), (28, 30, 40), dtype=np.uint8)
+    # 评论 tab 红线（实测 y=58..63, x≈2220..2278）
+    arr[58:64, 2220:2278] = (235, 50, 60)
+    # 评论正文里的亮图（实测 0.12~0.90 高度区暗度会跌到 0.797）
+    arr[400:1250, 2310:2840] = (190, 180, 165)
+    # 评论区底部输入框（与私信输入条像素特征相同）
+    arr[1760:1848, 2345:2960] = (70, 71, 80)
+    arr[1775:1828, 2883:2936] = (119, 70, 83)
+    assert w._has_comments_tab(arr) is True
+    assert w._classify_pixel_state_arr(arr) == "comments"
+
+
 def test_comments_not_misclassified_as_dm_before_dm_button(monkeypatch):
-    """未点私信按钮前，评论区输入条即使被判成 dm，也必须走点头像分支"""
+    """评论区输入条不能单独判成 dm（缺返回箭头+标题栏 X），必须走点头像分支"""
     import numpy as np
     from PIL import Image, ImageDraw
 
-    w, vlm, browser, _ = make_worker()
+    w, vlm, browser, _ = make_worker(state_seq=["comments"])
     w._dm_expected = False
     w._pending_user = ""
     w._after_send = False
@@ -1349,7 +1458,7 @@ def test_comments_not_misclassified_as_dm_before_dm_button(monkeypatch):
     img.save(path)
     browser.take_douyin_screenshot.return_value = str(path)
 
-    assert w._classify_pixel_state(str(path)) == "dm"
+    assert w._classify_pixel_state(str(path)) != "dm"
     assert w._looks_like_comments_panel(str(path)) is True
 
     picked, sent = [], []
@@ -1577,6 +1686,9 @@ def _make_dm_panel_image(path: Path) -> str:
     draw.ellipse((2883, 1775, 2936, 1828), fill=(119, 70, 83))
     draw.line((2940, 156, 2960, 176), fill=(150, 150, 150), width=4)
     draw.line((2940, 176, 2960, 156), fill=(150, 150, 150), width=4)
+    # 左上角返回箭头（私信面板组合特征）
+    draw.line((222, 42, 206, 56), fill=(150, 150, 150), width=4)
+    draw.line((206, 56, 222, 70), fill=(150, 150, 150), width=4)
     img.save(path)
     return str(path)
 
@@ -1755,5 +1867,550 @@ def test_worker_account_passed_to_dedup_and_records(monkeypatch):
     assert seen["dedup"] == "account_a"
     assert seen["click"] == "account_a"
     assert seen["today"] == "account_a"
+
+
+def test_find_douyin_window_ignores_document_titles(monkeypatch):
+    """「抖音截流文档.md」等文档窗不能抢先命中，必须选中真正的抖音窗口"""
+    from app.core import platform as plat
+    from app.core.browser import BrowserController
+
+    windows = [
+        (1972, "抖音截流文档.md", "Typora"),
+        (2058, "抖音评论私信控制台", "Google Chrome"),
+        (2137, "抖音", "抖音"),
+    ]
+    monkeypatch.setattr(plat, "list_all_windows", lambda: windows)
+    monkeypatch.setattr(plat, "is_window", lambda wid: True)
+
+    assert BrowserController().find_douyin_window() == 2137
+
+    # 只有网页版标题时，选中 Chrome 中的抖音页面，不误选文档窗
+    monkeypatch.setattr(
+        plat, "list_all_windows",
+        lambda: [windows[0], (2058, "抖音 - 记录美好生活", "Google Chrome")],
+    )
+    assert BrowserController().find_douyin_window() == 2058
+
+    # 没有任何抖音窗口时拒绝返回文档窗
+    monkeypatch.setattr(plat, "list_all_windows", lambda: [windows[0]])
+    assert BrowserController().find_douyin_window() is None
+
+
+def test_detect_video_play_state_arr():
+    """左下角两条竖杠=播放中，三角=已暂停"""
+    import numpy as np
+
+    w, h = 600, 400
+    # 播放中：两条白色竖杠
+    playing = np.full((h, w, 3), 24, dtype=np.uint8)
+    playing[int(h * 0.97):int(h * 0.985), 8:12] = 255
+    playing[int(h * 0.97):int(h * 0.985), 18:22] = 255
+    state = DouyinWorker._detect_video_play_state_arr(None, playing)
+    assert state is not None and state[0] is True
+    assert 8 <= state[1][0] <= 22 and int(h * 0.97) <= state[1][1] <= int(h * 0.985)
+
+    # 已暂停：向右三角
+    paused = np.full((h, w, 3), 24, dtype=np.uint8)
+    for dy in range(10):
+        paused[int(h * 0.965) + dy, 8:9 + dy] = 255
+    state = DouyinWorker._detect_video_play_state_arr(None, paused)
+    assert state is not None and state[0] is False
+
+    # 无图标：返回 None 交回 VLM
+    assert DouyinWorker._detect_video_play_state_arr(
+        None, np.full((h, w, 3), 24, dtype=np.uint8)
+    ) is None
+
+
+def test_pause_video_before_opening_comments(monkeypatch):
+    """视频播放时先点左下角暂停，再点评论图标；已暂停则不点暂停"""
+    from PIL import Image
+
+    td = tempfile.TemporaryDirectory()
+    shot = str(Path(td.name) / "dy_feed.png")
+    Image.new("RGB", (600, 400), (24, 24, 24)).save(shot)
+    w, vlm, browser, _ = make_worker()
+    clicks = []
+    w._click = lambda x, y, desc: clicks.append(desc)
+    w._detect_feed_comment_icon = lambda shot: (2933, 1314)
+    w._verify_state = lambda *a, **k: True
+    w._detect_video_play_state_arr = lambda arr: (True, (47, 1853))
+    w._action_open_comments(shot)
+    assert clicks == ["暂停视频播放", "打开评论区"]
+
+    clicks.clear()
+    w._detect_video_play_state_arr = lambda arr: (False, (47, 1853))
+    w._action_open_comments(shot)
+    assert clicks == ["打开评论区"], "已暂停时不应多点一次暂停"
+    td.cleanup()
+
+
+def test_detect_comment_expand_links_arr():
+    """像素识别「—— 展开1条回复 ∨」：按灰横线+右侧灰字定位，忽略普通评论文字"""
+    import numpy as np
+
+    crop = np.full((1200, 908, 3), 24, dtype=np.uint8)
+    # 第一条展开链接：横线 x=176..227 y=492..493，文字 x=247..382 y=483..504
+    crop[492:494, 176:228] = 120
+    crop[483:505, 247:383] = 150
+    # 普通评论正文：没有左侧细横线
+    crop[200:225, 250:700] = 180
+    links = DouyinWorker._detect_comment_expand_links_arr(None, crop)
+    assert len(links) == 1
+    assert 290 <= links[0][0] <= 350 and 485 <= links[0][1] <= 505
+
+
+def test_expand_uses_pixel_link_not_vlm_avatar(monkeypatch):
+    """像素识别到展开链接时不采信 VLM 漂到头像上的坐标"""
+    import numpy as np
+    from PIL import Image
+
+    td = tempfile.TemporaryDirectory()
+    crop = np.full((1200, 908, 3), 24, dtype=np.uint8)
+    crop[492:494, 176:228] = 120
+    crop[483:505, 247:383] = 150
+    crop_path = str(Path(td.name) / "crop.png")
+    Image.fromarray(crop).save(crop_path)
+    shot = str(Path(td.name) / "shot.png")
+    Image.new("RGB", (3024, 1898), (24, 24, 24)).save(shot)
+
+    w, vlm, browser, _ = make_worker()
+    clicks = []
+    w._click = lambda x, y, desc: clicks.append((x, y, desc))
+    # VLM 错把头像坐标当成展开链接（历史日志里的真实误判）
+    vlm.find_douyin_element.side_effect = lambda *a, **k: {"found": True, "center": [2451, 255]}
+    ok = w._try_expand_replies(shot, [100, 200], crop_path, 2116, 0)
+    assert ok is True
+    assert len(clicks) == 1
+    assert clicks[0][2] == "展开评论回复"
+    assert 2400 <= clicks[0][0] <= 2500 and 480 <= clicks[0][1] <= 505, clicks
+    td.cleanup()
+
+
+def test_detect_autoplay_toggle_arr():
+    """底部「连播」红色开启态可检测；灰色关闭态返回 None"""
+    import numpy as np
+
+    arr = np.full((1898, 3024, 3), 24, dtype=np.uint8)
+    pos = DouyinWorker._detect_autoplay_toggle_arr(None, arr)
+    assert pos is None
+    arr[1840:1868, 2512:2560] = (240, 60, 100)
+    pos = DouyinWorker._detect_autoplay_toggle_arr(None, arr)
+    assert pos is not None and 2500 <= pos[0] <= 2570 and 1840 <= pos[1] <= 1870
+    # 关掉后变灰
+    arr[1840:1868, 2512:2560] = (110, 110, 110)
+    assert DouyinWorker._detect_autoplay_toggle_arr(None, arr) is None
+
+
+def test_return_to_comments_disables_autoplay_and_repauses(monkeypatch):
+    """回评论区后如连播开着/视频恢复播放，识别评论前先关连播并暂停"""
+    import numpy as np
+    from PIL import Image
+
+    td = tempfile.TemporaryDirectory()
+    arr = np.full((1898, 3024, 3), 24, dtype=np.uint8)
+    arr[1838:1870, 40:50] = 255      # 两条竖杠=播放中
+    arr[1838:1870, 55:65] = 255
+    arr[1840:1868, 2512:2560] = (240, 60, 100)  # 连播红色=开
+    shot = str(Path(td.name) / "dy_comments.png")
+    Image.fromarray(arr).save(shot)
+
+    w, vlm, browser, _ = make_worker()
+    clicks = []
+    w._click = lambda x, y, desc: clicks.append(desc)
+    w._detect_comment_avatars = lambda path: []
+    w._verify_state = lambda *a, **k: True
+    vlm.recognize_douyin_comments.return_value = {
+        "comments": [{"username": "target", "avatar_center": [880, 300]}]
+    }
+
+    w._action_pick_commenter(shot)
+    assert "关闭连播" in clicks and "暂停视频播放" in clicks, clicks
+    assert clicks.index("关闭连播") < clicks.index("点击头像-target"), clicks
+    assert clicks.index("暂停视频播放") < clicks.index("点击头像-target"), clicks
+    td.cleanup()
+
+
+def test_expand_reply_after_returning_from_profile(monkeypatch):
+    """点完头像返回评论区后，下一轮先展开一条折叠回复，再挑下一个头像"""
+    import numpy as np
+    from PIL import Image
+
+    td = tempfile.TemporaryDirectory()
+    shot = str(Path(td.name) / "dy_comments.png")
+    full = np.full((1898, 3024, 3), 24, dtype=np.uint8)
+    Image.fromarray(full).save(shot)
+    crop = np.full((1898, 908, 3), 24, dtype=np.uint8)
+    crop[492:494, 176:228] = 120
+    crop[483:505, 247:383] = 150
+    crop_path = str(Path(td.name) / "crop.png")
+    Image.fromarray(crop).save(crop_path)
+
+    w, vlm, browser, _ = make_worker()
+    clicks = []
+    w._click = lambda x, y, desc: clicks.append(desc)
+    w._crop = lambda s, ratio: (crop_path, 2116, 0)
+    w._detect_comment_avatars = lambda path: []
+    vlm.recognize_douyin_comments.return_value = {
+        "comments": [{"username": "target", "avatar_center": [880, 300]}]
+    }
+    w._expand_before_next_avatar = True
+
+    w._action_pick_commenter(shot)
+    assert clicks == ["展开评论回复"], clicks
+    assert w._expand_before_next_avatar is True  # 保持展开阶段，继续找下一条展开链接
+    assert w._pending_user == ""
+
+    # 同一链接点击后画面未变化 → 退出展开阶段，正常挑头像（点完头像重新置展开标志）
+    w._action_pick_commenter(shot)
+    assert w._pending_user == "target"
+    assert "点击头像-target" in clicks
+    assert w._expand_before_next_avatar is True
+    td.cleanup()
+
+
+def test_expand_all_replies_before_next_avatar(monkeypatch):
+    """连续展开阶段：逐条点开不同用户下面的展开链接，直到无链接才去点头像"""
+    import numpy as np
+    from PIL import Image
+
+    td = tempfile.TemporaryDirectory()
+    shot = str(Path(td.name) / "dy_comments.png")
+    Image.fromarray(np.full((1898, 3024, 3), 24, dtype=np.uint8)).save(shot)
+
+    def make_crop(y: int) -> str:
+        crop = np.full((1898, 908, 3), 24, dtype=np.uint8)
+        if y:
+            crop[y:y + 2, 176:228] = 120
+            crop[y - 9:y + 13, 247:383] = 150
+        path = str(Path(td.name) / f"crop_{y}.png")
+        Image.fromarray(crop).save(path)
+        return path
+
+    crops = [make_crop(492), make_crop(900), make_crop(0)]
+    w, vlm, browser, _ = make_worker()
+    clicks = []
+    w._click = lambda x, y, desc: clicks.append(desc)
+    w._crop = lambda s, ratio: (crops.pop(0), 2116, 0)
+    w._detect_comment_avatars = lambda path: []
+    vlm.recognize_douyin_comments.return_value = {
+        "comments": [{"username": "target", "avatar_center": [880, 300]}]
+    }
+    w._expand_before_next_avatar = True
+
+    w._action_pick_commenter(shot)
+    assert clicks == ["展开评论回复"] and w._expand_before_next_avatar is True
+    w._action_pick_commenter(shot)
+    assert clicks == ["展开评论回复", "展开评论回复"] and w._expand_before_next_avatar is True
+    w._action_pick_commenter(shot)
+    assert w._pending_user == "target"
+    assert "点击头像-target" in clicks
+    assert w._expand_before_next_avatar is True
+    td.cleanup()
+
+
+def test_inbox_rejects_vlm_coord_above_first_row(monkeypatch):
+    """VLM 把搜索栏坐标当成会话行时拒绝点击"""
+    from PIL import Image, ImageDraw
+
+    img = Image.new("RGB", (3024, 1898), (37, 38, 49))
+    ImageDraw.Draw(img).rounded_rectangle((2346, 244, 2884, 306), radius=30, fill=(70, 71, 80))
+    td = tempfile.TemporaryDirectory()
+    path = Path(td.name) / "inbox.png"
+    img.save(path)
+
+    w, vlm, browser, _ = make_worker(state_seq=["dm"])
+    browser.take_douyin_screenshot.return_value = str(path)
+    w._pending_user = "target"
+    w.wait["inbox_settle"] = 0.8
+    vlm.find_douyin_conversation.return_value = {"found": True, "center": [2712, 300]}
+    monkeypatch.setattr(dw.time, "sleep", lambda s: None)
+
+    w._action_send_dm(str(path), "target")
+    assert w.action.click.call_count == 0, "首行(y=400)之上的坐标应拒绝"
+    td.cleanup()
+
+
+def test_wait_for_search_results_waits_in_place(monkeypatch):
+    """弱网时搜索结果未加载出来，原地轮询等待，不直接交回主流程"""
+    w, vlm, browser, _ = make_worker()
+    w.wait["after_open_comments"] = 2.0
+    shots = ["/tmp/loading1.png", "/tmp/loading2.png", "/tmp/loaded.png"]
+    browser.take_douyin_screenshot.side_effect = shots
+    monkeypatch.setattr(dw.time, "sleep", lambda s: None)
+    monkeypatch.setattr(
+        w, "_detect_search_first_video",
+        MagicMock(side_effect=[None, None, (331, 687)]),
+    )
+
+    got = w._wait_for_search_results()
+    assert got == "/tmp/loaded.png"
+    assert w._detect_search_first_video.call_count == 3
+
+
+def test_inbox_locate_twice_fails_moves_on(monkeypatch):
+    """消息列表连续两次定位不到目标会话时放弃该用户，不再卡到 15 步熔断"""
+    from PIL import Image, ImageDraw
+
+    img = Image.new("RGB", (3024, 1898), (37, 38, 49))
+    ImageDraw.Draw(img).rounded_rectangle((2346, 244, 2884, 306), radius=30, fill=(70, 71, 80))
+    td = tempfile.TemporaryDirectory()
+    path = Path(td.name) / "inbox.png"
+    img.save(path)
+
+    w, vlm, browser, _ = make_worker(state_seq=["dm"])
+    browser.take_douyin_screenshot.return_value = str(path)
+    w._pending_user = "target"
+    w.wait["inbox_settle"] = 0.8
+    vlm.find_douyin_conversation.return_value = {"found": False, "center": None}
+    monkeypatch.setattr(dw.time, "sleep", lambda s: None)
+
+    for _ in range(2):
+        w._action_send_dm(str(path), "target")
+    assert w.action.click.call_count == 0
+    assert w._after_send is True
+    assert w._pending_user == ""
+    assert w._inbox_locate_failures == 0
+    assert w._stats["failed_skipped"] == 1
+    td.cleanup()
+
+
+def test_detect_comment_avatars_shifted_and_indented_columns():
+    """头像列随评论面板右移、展开回复出现缩进列时仍能检出，且不把底部输入框当头像"""
+    import numpy as np
+    from PIL import Image, ImageDraw
+
+    crop = Image.new("RGB", (908, 1898), (28, 30, 40))
+    draw = ImageDraw.Draw(crop)
+    # 主评论头像列（实测 x≈118，面板右移时整列可漂到 x≈210）
+    for cy in (382, 618, 853, 1088):
+        draw.ellipse((86, cy - 31, 149, cy + 31), fill=(120, 140, 160))
+    # 展开回复后的缩进头像列（约右移 90px）
+    for cy in (740, 975):
+        draw.ellipse((178, cy - 31, 241, cy + 31), fill=(160, 110, 90))
+    # 底部输入框误检块：单块、偏左、不成列
+    draw.rectangle((90, 1780, 185, 1824), fill=(70, 71, 80))
+
+    got = DouyinWorker._detect_comment_avatars_arr(None, np.asarray(crop))
+    ys = [y for _x, y in got]
+    assert len(got) == 6
+    assert all(y < 1700 for y in ys)
+    assert sum(abs(x - 118) <= 8 for x, _ in got) == 4
+    assert sum(abs(x - 210) <= 8 for x, _ in got) == 2
+
+
+def test_dm_panel_classification_needs_combined_signature():
+    """私信面板必须同时有返回箭头 + 标题栏 X，单独输入条或顶部 X 都不判 dm"""
+    import numpy as np
+    from PIL import Image, ImageDraw
+
+    def base():
+        img = Image.new("RGB", (3024, 1898), (37, 38, 49))
+        draw = ImageDraw.Draw(img)
+        draw.rounded_rectangle((2345, 1760, 2960, 1848), radius=40, fill=(70, 71, 80))
+        draw.ellipse((2883, 1775, 2936, 1828), fill=(119, 70, 83))
+        return img, draw
+
+    w, *_ = make_worker()
+    img, _d = base()
+    assert w._classify_pixel_state_arr(np.asarray(img)) != "dm"
+
+    # 评论区/主页右上角 X（y≈47，0.025h）不算私信标题栏 X
+    img, d = base()
+    d.line((2955, 38, 2975, 58), fill=(150, 150, 150), width=4)
+    d.line((2955, 58, 2975, 38), fill=(150, 150, 150), width=4)
+    assert w._classify_pixel_state_arr(np.asarray(img)) != "dm"
+
+    # 组合特征齐全才判 dm
+    img, d = base()
+    _draw_dm_panel_signature(d)
+    assert w._classify_pixel_state_arr(np.asarray(img)) == "dm"
+
+
+def test_verify_state_rechecks_before_recovery(monkeypatch):
+    """切换超时后先重截复核（像素 + VLM），确认未到目标页才触发误点纠正"""
+    from PIL import Image, ImageDraw
+
+    comments = Image.new("RGB", (3024, 1898), (28, 28, 40))
+    cd = ImageDraw.Draw(comments)
+    cd.rectangle((2186, 206, 2243, 208), fill=(254, 44, 85))
+    for cy in (396, 691, 983):
+        cd.ellipse((2195, cy - 43, 2281, cy + 43), fill=(120, 120, 120))
+    comments_path = Path(tempfile.gettempdir()) / "dy_verify_comments.png"
+    comments.save(comments_path)
+    feed = Image.new("RGB", (3024, 1898), (150, 170, 200))
+    feed_path = Path(tempfile.gettempdir()) / "dy_verify_feed.png"
+    feed.save(feed_path)
+
+    w, vlm, browser, _ = make_worker(state_seq=["comments", "feed"])
+    w.wait["after_open_comments"] = 0.2
+    monkeypatch.setattr(dw.time, "sleep", lambda s: None)
+    monkeypatch.setattr(w, "_wait_for", lambda *a, **k: False)
+    recoveries = []
+    monkeypatch.setattr(
+        w, "_recover_to_safe_state",
+        lambda shot, reason: recoveries.append(reason) or False,
+    )
+
+    # 1) 超时后重截已是评论区 → 像素复核命中，不纠正
+    browser.take_douyin_screenshot.return_value = str(comments_path)
+    assert w._verify_state({"comments"}, "after_open_comments", "打开评论区") is True
+    assert recoveries == []
+
+    # 2) 重截仍像 feed，但 VLM 确认已进评论区 → 不纠正
+    browser.take_douyin_screenshot.return_value = str(feed_path)
+    assert w._verify_state({"comments"}, "after_open_comments", "打开评论区") is True
+    assert recoveries == []
+
+    # 3) 像素 + VLM 都不是评论区 → 才触发纠正
+    assert w._verify_state({"comments"}, "after_open_comments", "打开评论区") is False
+    assert len(recoveries) == 1
+
+
+def test_detect_dm_send_failure_exclamation():
+    """蓝色气泡左侧红色感叹号圆 = 发送失败；普通气泡或关注按钮不误报"""
+    import numpy as np
+    from PIL import Image, ImageDraw
+
+    w, *_ = make_worker()
+    img = Image.new("RGB", (3024, 1898), (37, 38, 49))
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle((2300, 700, 2450, 790), radius=20, fill=(75, 151, 243))
+    assert w._detect_dm_send_failure_arr(np.asarray(img)) is False
+    d.ellipse((2266, 725, 2294, 753), fill=(237, 77, 101))
+    d.ellipse((2276, 731, 2284, 747), fill=(37, 38, 49))  # 感叹号笔画
+    assert w._detect_dm_send_failure_arr(np.asarray(img)) is True
+
+    # 单独的红色关注按钮不算发送失败
+    img2 = Image.new("RGB", (3024, 1898), (28, 33, 46))
+    ImageDraw.Draw(img2).rounded_rectangle(
+        (2522, 316, 2771, 381), radius=33, fill=(234, 68, 90),
+    )
+    assert w._detect_dm_send_failure_arr(np.asarray(img2)) is False
+
+
+def test_dm_send_failure_not_counted_as_sent(monkeypatch):
+    """发送后出现红色感叹号：记 failed_skipped，不记成功、不写消息库"""
+    from PIL import Image, ImageDraw
+
+    fail = Image.new("RGB", (3024, 1898), (37, 38, 49))
+    fd = ImageDraw.Draw(fail)
+    fd.rounded_rectangle((2345, 1760, 2960, 1848), radius=40, fill=(70, 71, 80))
+    fd.ellipse((2883, 1775, 2936, 1828), fill=(119, 70, 83))
+    _draw_dm_panel_signature(fd)
+    fd.rounded_rectangle((2400, 700, 2550, 790), radius=20, fill=(75, 151, 243))
+    fd.ellipse((2366, 725, 2394, 753), fill=(237, 77, 101))
+    fail_path = Path(tempfile.gettempdir()) / "dy_send_failed.png"
+    fail.save(fail_path)
+
+    w, vlm, browser, _ = make_worker(state_seq=["dm"])
+    browser.take_douyin_screenshot.return_value = str(fail_path)
+    w._pending_user = "koi"
+    w._from_inbox = False
+    w._current_click_event_id = 42
+    recorded = []
+    monkeypatch.setattr(dw, "record_douyin_message", lambda *a, **k: recorded.append(a) or 1)
+    updates = []
+    monkeypatch.setattr(dw, "update_douyin_click_result", lambda *a, **k: updates.append((a, k)))
+
+    w._run_real_iteration(1)
+    assert recorded == []
+    assert w._stats["total_applied"] == 0
+    assert w._stats["failed_skipped"] == 1
+    assert w._after_send is True
+    assert any("发送失败" in d["reason"] for d in w._decisions)
+    assert updates and updates[0][0][1] == "failed"
+
+
+def test_detect_top_search_box_arr():
+    """顶部搜索框用像素直接定位，避免远程 VLM 超时导致鼠标长时间不动"""
+    import numpy as np
+    from PIL import Image, ImageDraw
+
+    img = Image.new("RGB", (3024, 1898), (22, 24, 34))
+    ImageDraw.Draw(img).rounded_rectangle(
+        (1000, 16, 1990, 96), radius=40, fill=(57, 58, 67),
+    )
+    got = DouyinWorker._detect_top_search_box_arr(np.asarray(img))
+    assert got is not None
+    assert abs(got[0] - 1495) <= 20 and abs(got[1] - 56) <= 10
+
+
+def test_feed_pixel_shortcut_skips_vlm_on_open_comments(monkeypatch):
+    """搜索打开视频后靠右侧评论图标直判 feed，不回退远端 VLM 卡在详情页"""
+    from PIL import Image
+
+    td = tempfile.TemporaryDirectory()
+    shot = str(Path(td.name) / "dy_feed.png")
+    Image.new("RGB", (600, 400), (24, 24, 24)).save(shot)
+    w, vlm, browser, _ = make_worker()
+    browser.take_douyin_screenshot.return_value = shot
+    w._detect_feed_comment_icon = lambda s: (2931, 1247)
+    clicks = []
+    w._click = lambda x, y, desc: clicks.append(desc)
+    w._verify_state = lambda *a, **k: True
+
+    w._run_real_iteration(1)
+    assert w._last_state == "feed"
+    assert vlm.detect_douyin_state.call_count == 0
+    assert "打开评论区" in clicks
+    td.cleanup()
+
+
+def test_vlm_stop_check_aborts_retries(monkeypatch):
+    """停止请求立即中止 VLM 超时重试链，不再空等单次 20s 的多轮超时"""
+    from app.core.vlm import VLMEngine
+
+    engine = VLMEngine({"mode": "remote", "timeout": 30, "max_retries": 5})
+    calls = []
+
+    def boom(*a, **k):
+        calls.append(1)
+        raise RuntimeError("Read timed out")
+
+    monkeypatch.setattr(engine, "_call_vlm", boom)
+    engine.stop_check = lambda: True
+    assert "error" in engine._call_with_retry("/tmp/x.png", "p")
+    assert calls == []  # 调用前就检查，已停止则不再发请求
+
+    calls.clear()
+    engine.stop_check = lambda: len(calls) >= 1
+    assert "error" in engine._call_with_retry("/tmp/x.png", "p")
+    assert len(calls) == 1  # 第一次超时后立即放弃后续重试
+
+
+def test_recognize_comments_limits_image_width(monkeypatch):
+    """评论识别限宽，降低 DeepSeek 多模态冷请求长尾"""
+    from app.core.vlm import COMMENTS_MAX_WIDTH, VLMEngine
+
+    engine = VLMEngine({"mode": "remote", "timeout": 20, "max_retries": 3})
+    seen = {}
+
+    def fake_call(path, prompt, max_width=None):
+        seen["max_width"] = max_width
+        return {"comments": []}
+
+    monkeypatch.setattr(engine, "_call_with_retry", fake_call)
+    engine.recognize_douyin_comments("/tmp/comments.png")
+    assert seen["max_width"] == COMMENTS_MAX_WIDTH == 1200
+
+
+def test_user_flow_log_contains_nickname_button_decision_message(caplog):
+    """操作流水日志完整展示昵称、点击按钮、判断结果、私信内容与最终结果"""
+    import logging
+
+    w, _, _, _ = make_worker()
+    with caplog.at_level(logging.INFO, logger="app.core.douyin_worker"):
+        w._flow_start("峰爸", "评论头像(210,443)", "你好")
+        w._flow_add(judgment="主页身份校验通过", button="私信按钮(2900,300)")
+        w._flow_add(judgment="发送后无红色感叹号", result="已发送")
+    flow_lines = [r.message for r in caplog.records if "[流水]" in r.message]
+    assert len(flow_lines) == 3
+    last = flow_lines[-1]
+    assert "用户=「峰爸」" in last
+    assert "评论头像(210,443) → 私信按钮(2900,300)" in last
+    assert "主页身份校验通过；发送后无红色感叹号" in last
+    assert "私信=你好" in last
+    assert "结果=已发送" in last
 
 

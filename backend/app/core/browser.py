@@ -19,12 +19,25 @@ from app.utils.paths import get_data_dir
 
 logger = get_logger(__name__)
 
-# 抖音电脑版客户端窗口标题关键词
-# 桌面客户端标题通常为「抖音」；网页版为「抖音 - ...」或 douyin.com
-_DOUYIN_TITLE_KEYWORDS = ("抖音", "douyin")
+# 抖音窗口标题必须是「抖音」本身或抖音网页版标题，不能只做子串匹配：
+# 否则「抖音截流文档.md」这类 Typora/编辑器文档窗会抢先命中，截图/点击全落到文档上。
+_DOUYIN_PROC_KEYS = ("douyin", "抖音")
 
 # 主流浏览器进程名（小写匹配）
 _BROWSER_PROCESSES = ("msedge", "chrome", "firefox", "edge", "safari", "douyin")
+
+
+def _is_douyin_title(title: str) -> bool:
+    """严格判断是否为抖音客户端/网页版标题（排除标题里恰好含「抖音」的文档窗）"""
+    t = (title or "").strip().lower()
+    if not t:
+        return False
+    t = t.replace("–", "-").replace("—", "-").replace("－", "-")
+    return (
+        t in ("抖音", "douyin", "抖音网页版")
+        or t.startswith(("抖音 -", "抖音-", "抖音 |", "抖音网页版 -"))
+        or t.startswith(("douyin -", "douyin.com"))
+    )
 
 
 class BrowserController:
@@ -60,20 +73,39 @@ class BrowserController:
         # 普通 OnScreenOnly 列表会漏掉它。
         windows = plat.list_all_windows()
         # 进程名关键词：英文 douyin + 中文「抖音」（macOS 客户端进程名是中文）
-        proc_keys = ("douyin", "抖音")
-        # 1. 标题关键词匹配
-        for wid, title, _proc in windows:
-            if any(k in title for k in _DOUYIN_TITLE_KEYWORDS):
+        proc_keys = _DOUYIN_PROC_KEYS
+
+        def is_douyin_proc(proc: Optional[str]) -> bool:
+            return bool(proc) and any(k in proc.lower() for k in proc_keys)
+
+        def is_browser_proc(proc: Optional[str]) -> bool:
+            return bool(proc) and any(k in proc.lower() for k in _BROWSER_PROCESSES)
+
+        # 1. 抖音客户端进程 + 严格标题（如 macOS 客户端「抖音」），最可信
+        for wid, title, proc in windows:
+            if is_douyin_proc(proc) and _is_douyin_title(title):
                 self._cached_hwnd = wid
                 logger.info("找到抖音窗口 id=%s title=%s", wid, title)
                 return wid
-        # 2. 进程名匹配（桌面客户端进程名可能是中文「抖音」或英文 douyin）
+        # 2. 浏览器进程 + 抖音网页版标题
+        for wid, title, proc in windows:
+            if is_browser_proc(proc) and _is_douyin_title(title):
+                self._cached_hwnd = wid
+                logger.info("找到抖音窗口 id=%s title=%s", wid, title)
+                return wid
+        # 3. 其他进程的严格抖音标题（兜底，仍拒绝「抖音xxx.md」这类子串命中）
+        for wid, title, _proc in windows:
+            if _is_douyin_title(title):
+                self._cached_hwnd = wid
+                logger.info("找到抖音窗口 id=%s title=%s", wid, title)
+                return wid
+        # 4. 进程名匹配（桌面客户端进程名可能是中文「抖音」或英文 douyin）
         #    抖音会开多个无标题的小辅助窗（1512x33 菜单栏占位等），按进程名遍历时
         #    它们可能排在真窗口前面，导致缓存错误 hwnd → 截图全黑/点击错位。
         #    真窗口有标题「抖音」，辅助窗无标题，因此优先选有标题的候选。
         proc_candidates = [
             (wid, title, proc) for wid, title, proc in windows
-            if proc and any(k in proc.lower() for k in proc_keys)
+            if is_douyin_proc(proc)
         ]
         if proc_candidates:
             titled = [c for c in proc_candidates if (c[1] or "").strip()]

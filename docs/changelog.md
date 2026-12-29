@@ -3,6 +3,65 @@
 > 检索方式：Ctrl+F 模块名/症状关键词。条目格式见 `.trae/skills/changelog-first`。
 > 改代码前先查这里，改完立即追加。
 
+## v3.3.27 (2026-12-28)
+
+- **[评论] 折叠回复未展开导致漏点**：评论区「展开2条回复/展开4条回复/展开更多」下的回复头像不可见，本屏处理完就滚动跳过。修复：滚动前用 VLM 定位一条展开链接点击（每轮一条，逐层展开），下一轮重新识别露出的回复头像走同一点击流程；配对兼顾 x 以区分缩进回复头像，点击后画面不变则放弃展开改滚动。
+  教训：一层层展开靠状态机逐轮推进，不能在同一屏按旧坐标连点多个展开链接
+  涉及：`douyin_worker.py`(_try_expand_replies/_action_pick_commenter) `vlm.py`(_PROMPT_DOUYIN_COMMENTS) `tests/test_douyin_worker.py`（新增 2 例）
+- **[启动脚本] 误报端口 8088 已占用**：`lsof -ti :8088` 把 CLOSED 客户端连接算进占用，导致重启被拒。修复：统一用 `lsof -nP -iTCP:8088 -sTCP:LISTEN -t` 只认 LISTEN。
+  涉及：`start_server.sh`(start/stop/status)
+- **[窗口] 鼠标不动（选中 Typora 文档窗当抖音）**：`find_douyin_window` 按「抖音」子串匹配，选中 `抖音截流文档.md`，截图全是文档 → 状态 other → 只按 Esc 不产生鼠标动作。修复：标题严格匹配「抖音/抖音 - .../douyin.com」并优先抖音客户端/浏览器进程，拒绝文档窗子串命中。
+  教训：窗口匹配不能用宽泛子串，文档标题里带产品名是最常见的抢窗来源
+  涉及：`browser.py`(_is_douyin_title/find_douyin_window) `tests/test_douyin_worker.py`（新增 1 例）
+- **[视频] 播放中自动连播轮播切走当前视频**：进评论区前视频仍在播放，播完自动切下一条导致评论识别错位。修复：`_action_open_comments` 先判左下角播放/暂停图标（两条竖杠=播放中，三角=已暂停），播放中先点暂停按钮；像素不确定时回退 VLM `detect_douyin_play_state`，不盲点。
+  涉及：`douyin_worker.py`(_detect_video_play_state_arr/_pause_video_if_playing) `vlm.py`(_PROMPT_DOUYIN_PLAY_STATE) `tests/test_douyin_worker.py`（新增 2 例）
+- **[评论] 展开链接没点中反而进了头像主页**：VLM 找「展开1条回复」把坐标给到 (2451,255)，实际点在吉泰头像上进了 profile。修复：改为像素检测「细灰横线+右侧展开文字」直接定位链接（实测 dy_2.png 命中 5 条，y=493/784/1075/1367/1658），VLM 兜底坐标若落在头像列则拒绝点击。
+  教训：展开链接的 y 坐标不能用 VLM 猜，横线像素特征是确定性的
+  涉及：`douyin_worker.py`(_detect_comment_expand_links_arr/_try_expand_replies) `tests/test_douyin_worker.py`（新增 2 例）
+- **[视频] 暂停后又自动播放/轮播**：开场点暂停确实生效(dy_2 为▶)，但从主页返回评论区后视频自动恢复播放(dy_7 又为❚❚)，且「连播」一直红色开启。修复：新增 `_detect_autoplay_toggle_arr` 像素识别红色连播开关并点击关闭；`_action_pick_commenter` 识别评论前再做一次像素级关连播+暂停（不调 VLM）。
+  涉及：`douyin_worker.py`(_detect_autoplay_toggle_arr/_disable_autoplay_if_on/_pause_video_if_playing) `tests/test_douyin_worker.py`（新增 2 例）
+- **[私信] 消息列表盲点第一行发错人**：固定等 `inbox_settle` 后盲点第一行会话，目标用户还在列表第二行时点到「辽峰 葡萄」，发送前校验才放弃。修复：VLM `find_douyin_conversation` 轮询识别目标昵称的会话行并点其中心；识别不到就不点任何会话，保留发送前昵称校验兜底。
+  教训：消息列表行序不可假设，必须先按昵称认准行再点
+  涉及：`vlm.py`(_PROMPT_DOUYIN_FIND_CONVERSATION/find_douyin_conversation) `douyin_worker.py`(_action_send_dm) `tests/test_douyin_worker.py`（改 1 例、新增 1 例）
+- **[评论] 回评论区后展开链接迟迟不点**：展开只在「本屏候选全部处理完才触发」，回评论区后直接进周期等待；另外消息列表 VLM 曾把搜索栏 (2712,404) 当成会话行导致打开会话超时。修复：点完头像返回后设 `_expand_before_next_avatar`，下一轮先用像素检测展开一条折叠回复（不回退 VLM），展开与点头像交替推进；VLM 会话坐标必须落在检测到的首行及下方，否则继续等待不点。
+  涉及：`douyin_worker.py`(_action_pick_commenter/_try_expand_replies/_action_send_dm) `tests/test_douyin_worker.py`（新增 2 例）
+- **[搜索] 弱网搜索页还在转圈就交回主流程**：`_wait_for_search_results` 只等 `after_open_comments=2s`，13:58 实测 2s 时仍是加载中（4s 后才出结果），导致「未找到第一个搜索结果视频」进而误点纠正。修复：原地轮询至多 15s 直到封面检出，并每 3s 打进度；点开视频后也等待搜索网格消失（至多 8s）再判重试。
+  涉及：`douyin_worker.py`(_wait_for_search_results/_search_and_open_video) `tests/test_douyin_worker.py`（新增 1 例）
+- **[私信] 会话列表 VLM 把顶部搜索框当会话行导致任务熔断**：14:10~14:11 目标「科技---」实际在第二行(y≈544，见 dy_24.png)，VLM 每轮却返回 (2710,~280) 搜索框坐标，被行区域校验拦下后反复重试，连续 15 步无进展自动停止。修复：VLM 输入裁剪到会话列表区域 `(0.75, list_top, 1.0, 0.98)` 排除搜索框，提示词明确图中只有会话行；连续两次定位不到则标记 `failed_skipped` 退回评论区处理下一个用户，不再卡死熔断。
+  教训：VLM 输入范围要先剔除易混淆的 UI 元素；定位失败要有上限并降级继续，不能无限重试到全局熔断
+  涉及：`vlm.py`(_PROMPT_DOUYIN_FIND_CONVERSATION) `douyin_worker.py`(_action_send_dm/_inbox_locate_failures) `tests/test_douyin_worker.py`（新增 1 例）
+- **[评论] 多次展开时头像列横移导致大量漏点**：14:43~14:45 在 4913 条评论的视频上实测，展开链接连续点击正常（6 次），但评论面板布局变化使头像列从裁剪 x≈118 漂到 x≈210，超出 `_detect_comment_avatars_arr` 固定 4%~22% 的搜索范围，VLM 认出的用户大量因「头像不在可见头像列」被跳过（20 次），并触发 4 次误点纠正。修复：搜索范围放宽到 2%~34%，圆形连通块按 x 聚类，只保留垂直成列的主评论列与缩进回复列（最多两列），剔除底部输入框等零散单块误检；实测 dy_31 检出 6 个、dy_7 同时检出主列与缩进回复列。
+  教训：头像列位置不能按固定比例假设，放宽搜索范围后必须用「成列」先验过滤误检
+  涉及：`douyin_worker.py`(_detect_comment_avatars_arr) `tests/test_douyin_worker.py`（新增 1 例）
+- **[评论] 展开链接误把头像圆当灰横线空点**：14:48~14:51 在 4913 评论视频上复测，头像列检出恢复（漏点从 20 降到 3），但无展开链接的屏幕仍被 `_detect_comment_expand_links_arr` 误检出 4 条并空点 2 次（头像圆上缘的水平灰段被当成横线）。修复：细灰横线增加垂直厚度判据（仅 1~2px 高、上下 3px 无同宽段）、宽度/区间约束（实测 x=176..227 宽 52px）以及与头像中心 y 不重合（±35px）过滤；头像检测同步收紧近圆宽高比 0.8~1.25、尺寸上限 0.10w，避免「头像+昵称连体块」冒充头像列。实测 manual_check.png 只命中 2 条真实展开链接，dy_23/test_shifted 无误检。
+  教训：像素特征要靠「形状+位置+互斥」组合判定，单看一行灰像素宽度会把头像圆上缘当细横线
+  涉及：`douyin_worker.py`(_detect_comment_expand_links_arr/_try_expand_replies/_detect_comment_avatars_arr)
+- **[状态] 评论区被误判成私信面板，反复「打开→关闭评论区」**：14:58 搜索「光头强」视频实测，评论图标点击后加载略慢超过 2s 触发 `_verify_state` 纠正；此时评论区正文亮图（蛋糕缩略图）把 12%~90% 高度区的暗色占比压到 0.797，卡在 0.80 硬阈值下使 `_has_comments_tab` 返回 False，底部输入框随即被判成 `dm`，误点纠正点右上角 X (2971,47) 把刚打开的评论区关掉回到 feed，下一轮再打开，形成循环。修复：暗面板只取顶部 tab 行区域(2%~20% 高度)判断、门槛 0.70，评论红线保留决定性判据。实测 dy_recover_start.png / dy_comments_wait.png 均判 comments，feed/profile/dm 不受影响。
+  教训：状态分类的暗色占比不能取包含正文图片的整块区域，硬阈值边界（0.797 vs 0.80）会让真实页面突然翻转类别
+  涉及：`douyin_worker.py`(_has_comments_tab) `tests/test_douyin_worker.py`（新增 1 例）
+- **[状态] 评论区/私信面板判定加固（组合特征 + 超时复核）**：输入条单一特征不足以区分两者（评论区「留下你的精彩评论吧」与私信输入条同色），且 `_verify_state` 超时即纠正会把刚打开的评论区反向关掉。修复：① 新增 `_has_dm_panel_signature`，私信面板须同时具备左上返回箭头与右上角标题栏 X（y 落在 6%~14%h，排除评论区/主页顶部 2.5%h 的图钉或关闭 X），缺一即不判 dm、交回 VLM；② `_verify_state` 超时后先重截，像素或 VLM 命中预期页面就取消误点纠正；③ `_recover_to_safe_state` 点击关闭 X 前同样校验标题栏高度，顶部 X 一律改按 Esc。实测 dy_4/dy_5=dm、dy_recover_start/test_shifted=comments、dy_6/dy_9=profile、dy_7/dy_8=feed；全量 83 passed。
+  教训：相似面板不能靠单一共享元素分类，必须多特征互斥；动作超时不等于误点，纠正前要先复核当前画面
+  涉及：`douyin_worker.py`(_has_dm_panel_signature/_classify_pixel_state_arr/_verify_state/_recover_to_safe_state) `tests/test_douyin_worker.py`（新增 2 例、更新 5 例合成图）
+- **[状态] 主页叠加私信面板被误判评论区，一直滚动不发送**：15:17 对「🍉.」点私信后私信面板已打开（超时复核 VLM 确认 dm），但 dy_48 中主页「关注」红按钮左边缘 (x=2523..2539, y=167..168, 宽 17px) 落入 `_has_comments_tab` 的红线区间 0.71~0.84w 且满足宽度下限 10，误判为 comments → 第 48~51 轮反复「评论面板未识别到用户，向下滚动加载更多」，私信面板一直不关闭也不发送。修复：评论红线 x 收窄到 0.71~0.79w、宽度下限提到 30px（实测评论红线宽 58px）；`_classify_pixel_state_arr` 把「输入条 + 私信组合特征」提到评论红线之前。实测 dy_48~51=dm、dy_recover_start/dy_comments_wait=comments，全量 83 passed。
+  涉及：`douyin_worker.py`(_has_comments_tab/_classify_pixel_state_arr)
+- **[私信] 发送失败(红色感叹号)被误记为成功**：未互关用户触发抖音「对方回复或关注你之前，只能发送一条文字消息」限制时，蓝色气泡(RGB≈75,151,243)左侧出现 28x28 红色感叹号圆 ❗(RGB≈237,77,101)，但 `_action_send_dm` 点完发送直接记 `total_applied` 并写库去重。修复：新增 `_detect_dm_send_failure_arr`，按「红色近圆 + 右侧 4~40px 紧邻蓝色气泡」组合判定；发送后重截核验，命中则记 `failed_skipped`、不写 `douyin_messages`、关联点击事件记 failed、走关面板→回主页→回评论区。实测真实失败截图命中 True，正常 dm/主页/评论区均 False；全量 85 passed。
+  涉及：`douyin_worker.py`(_detect_dm_send_failure_arr/_action_send_dm) `tests/test_douyin_worker.py`（新增 2 例）
+- **[评论] 折叠回复改为连续逐级展开（循环往复）**：原逻辑点完头像返回后每轮只展开 1 条就退出展开阶段去点下一个头像（「展开1条↔点1个头像」交替），15:15 实测同屏 7 条/5 条展开链接也只点 1 条；点击无效或到 users_per_video 上限时剩余链接被跳过。修复：`_expand_before_next_avatar` 在连续展开阶段保持 True，每轮点一条最上方展开链接并 return，直到 `_try_expand_replies` 返回 False（无链接或同位置点击无效）才退出展开、点新露出的回复头像，点完头像再次进入展开阶段，循环往复。
+  涉及：`douyin_worker.py`(_action_pick_commenter) `tests/test_douyin_worker.py`（新增 1 例、改 1 例）
+- **[搜索] 鼠标长时间不动（卡在顶部搜索框 VLM 识别）**：15:41 任务 `iterations=0, click_count=0`，15:41:26 发出远程 VLM `find_douyin_element` 找顶部搜索框，至 15:41:49 用户停止时仍未返回（远端超时 30s），期间无任何点击；同时 `抖音窗口前置失败(退避 0.0s)` 属本环境常态、不影响点击落点。修复：新增 `_detect_top_search_box_arr` 用灰蓝圆角长条最大连通域（实测 x=991..1997, y=14..98, RGB≈57,58,67）毫秒级定位搜索框，仅像素失败才回退 VLM。实测 dy_search_start.png 返回 (1494,56)，全量 87 passed。
+  教训：固定 UI 元素不要远程 VLM 优先，30s 超时会表现为「鼠标完全不动」
+  涉及：`douyin_worker.py`(_detect_top_search_box_arr/_search_and_open_video) `tests/test_douyin_worker.py`（新增 1 例）
+- **[搜索/停止] 卡在视频详情页不点评论区，停止按钮无效**：15:45 搜索打开「单身奶爸」视频后 dy_1.png 为 feed 页，但像素分类返回 None → 回退 `vlm.detect_douyin_state`，远端 DeepSeek 30s 超时×3 重试（15:47:08 第 1 次 Read timed out），期间不点评论图标；且停止请求只在轮次间隙检查，VLM 重试链不响应导致「停止任务没用」。修复：① `_run_real_iteration` 像素未命中时先按右侧评论气泡直判 `feed`（dy_1 命中 (2931,1247)），跳过 VLM；② `_action_open_comments` 暂停判断改纯像素、不回退 VLM；③ `VLMEngine.stop_check` 由 worker 注入 `_is_stopped`，远端超时重试前/后立即中止。
+  教训：远端 VLM 超时重试链必须可中断，否则停止接口形同虚设；固定 UI 状态（feed）优先像素直判
+  涉及：`douyin_worker.py`(_run_real_iteration/_action_open_comments) `vlm.py`(_call_with_retry) `tests/test_douyin_worker.py`（新增 2 例）
+- **[模型] DeepSeek 多模态冷请求偶发读超时导致评论识别卡住**：15:58 任务在「评论面板：识别评论用户」卡 60s 报 `api.deepseek.com Read timed out`，停止按钮因阻塞读也要约 57s 才生效。实测账号下仅 `deepseek-flash` 支持图像（`deepseek-v4-pro` 会把私信面板误判成 comments），冷请求约 1/3~2/3 挂起、重试常 1~2s 命中缓存返回。修复：`timeout 60→20s`、`max_retries 2→3`，评论裁剪图 `_call_with_retry` 限宽 1200（COMMENTS_MAX_WIDTH）降低长尾；停止最多等一次读超时即生效。
+  教训：远端多模态偶发挂起无法靠换同厂模型根治，短超时+多次重试比长超时更有效
+  涉及：`config/model_config.yaml` `vlm.py`(recognize_douyin_comments) `tests/test_douyin_worker.py`（新增 1 例）
+- **[后台] 新增「实时日志」页面**：任务中途偶发卡住时只能翻 `douyin_dm.log`（已 255MB）无法判断是在节奏等待还是远端超时。新增 `GET /api/logs/tail` 从文件尾倒读+字节 offset 增量拉取（支持级别/关键词过滤、主日志/坐标埋点切换、文件白名单），前端新增 `/logs` 页面每秒刷新、自动跟随，并自动在相邻日志间隔 ≥3s 处插入「静默 Xs」提示行、高亮等待/超时记录。
+  涉及：`api/logs.py`(新增) `api/router.py` `frontend/src/views/Logs.vue`(新增) `frontend/src/router/index.ts` `frontend/src/layouts/MainLayout.vue` `tests/test_logs_api.py`(新增 2 例)
+- **[日志] 新增用户操作流水**：昵称/点击按钮/判断结果/私信内容/最终结论原本散落在 STEP、action、校验等多条日志里难以对照。在 `douyin_worker.py` 增加 `_flow_start/_flow_add/_flow_skip/_log_flow`，每个用户按关键节点输出 `[流水] 用户=「X」 | 按钮=... | 判断=... | 私信=... | 结果=...`（覆盖未点击跳过、头像、私信按钮、会话行、身份/发布日期/对象校验、发送按钮、红色感叹号失败与成功）；实时日志页新增「操作流水」表格视图按列展示。
+  涉及：`douyin_worker.py`(_log_flow/_flow_start/_flow_add/_flow_skip 及各动作节点) `frontend/src/views/Logs.vue` `tests/test_douyin_worker.py`（新增 1 例）
+
 ## v3.3.26 (2026-08-27)
 
 - **[投递] 假投递根治（点击被抢却记成功）**：用户点「停止」后手在鼠标上 → SetCursorPos 后 0.2s 等待窗口内鼠标被拖走 → 点击落空但记录成功。修复：按下前守卫拉回 + 点击后落点校验(delta>30px 重试) + 失败记 click_failed。

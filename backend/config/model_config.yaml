@@ -10,8 +10,10 @@ vlm:
   remote_api_key: ''
   remote_model: deepseek-flash
   remote_disable_thinking: true
-  timeout: 60
-  max_retries: 2
+  # DeepSeek 多模态冷请求偶发挂起：单次 20s 超时、最多重试 3 次（重试常 1~2s 命中缓存返回），
+  # 既减少卡顿，也让停止按钮最多等 20s 即可生效
+  timeout: 20
+  max_retries: 3
 ocr:
   mode: ollama
   ollama_url: http://localhost:11434
