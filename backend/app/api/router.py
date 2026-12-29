@@ -51,6 +51,47 @@ async def health() -> dict:
     }
 
 
+@api_router.get("/diagnostics", tags=["system"])
+async def diagnostics() -> dict:
+    """一键排障：角色、中心库连通性、抖音窗口尺寸与最近日志（供从机直接发回分析）"""
+    from app.api.logs import _read_tail
+    from app.core.browser import BrowserController
+    from app.main import app
+    from app.models.database import get_database_url, query_one, use_remote_db
+    from app.utils.paths import get_log_dir
+
+    db_ok, db_err = True, ""
+    try:
+        query_one("SELECT 1 AS ok")
+    except Exception as e:
+        db_ok, db_err = False, str(e)[:200]
+
+    browser = BrowserController()
+    hwnd = browser.find_douyin_window()
+    rect = browser.get_douyin_window_rect() if hwnd else None
+    rect_w = rect[2] - rect[0] if rect else 0
+    rect_h = rect[3] - rect[1] if rect else 0
+    healthy = rect_w >= 1000 and rect_h >= 600
+    url = get_database_url()
+    db_target = url.split("@")[-1] if "@" in url else ("本机 SQLite" if not use_remote_db() else "已配置")
+
+    log_path = get_log_dir() / "douyin_dm.log"
+    lines, _ = _read_tail(log_path, 80) if log_path.exists() else ([], 0)
+    return {
+        "role": get_machine_role(),
+        "version": app.version,
+        "db": {"remote": use_remote_db(), "target": db_target, "ok": db_ok, "error": db_err},
+        "window": {
+            "found": bool(hwnd),
+            "rect": list(rect) if rect else None,
+            "size": [rect_w, rect_h],
+            "healthy": healthy,
+            "hint": "" if healthy else "未找到抖音窗口或高度过小（可能最小化）：点任务栏图标还原并最大化",
+        },
+        "recent_logs": lines[-60:],
+    }
+
+
 @api_router.post("/window/focus", tags=["system"])
 async def focus_window() -> dict:
     """将应用窗口置于前台（任务完成时调用）"""

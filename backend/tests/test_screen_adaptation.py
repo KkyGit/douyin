@@ -128,3 +128,26 @@ def test_calibration_detects_minimized_window(monkeypatch, tmp_path: Path):
     data = resp.json()
     assert data["window_health"] == "minimized_or_abnormal"
     assert "最小化" in data["hints"][0]
+
+
+def test_diagnostics_reports_minimized_window(monkeypatch, tmp_path: Path):
+    """一键排障接口直接给出窗口是否健康与最小化工单提示"""
+    class DummyBrowser:
+        def find_douyin_window(self):
+            return 1
+        def get_douyin_window_rect(self):
+            return (0, -44, 1920, 0)
+
+    monkeypatch.setattr("app.api.router.get_app_root", lambda: tmp_path)
+    monkeypatch.delenv("ROLE", raising=False)
+    monkeypatch.setattr("app.core.browser.BrowserController", lambda: DummyBrowser())
+    monkeypatch.setattr("app.models.database.query_one", lambda sql, params=(): {"ok": 1})
+    monkeypatch.setattr("app.utils.paths.get_log_dir", lambda: tmp_path)
+
+    resp = client.get("/api/diagnostics")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["role"] == "slave"
+    assert data["db"]["ok"] is True
+    assert data["window"]["healthy"] is False
+    assert "最小化" in data["window"]["hint"]

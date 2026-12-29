@@ -79,6 +79,8 @@
   涉及：`core/platform.py` `api/calibration.py` `core/browser.py` `tests/test_screen_adaptation.py`(新增 1 例、改 1 例)
 - **[状态] 评论区像素兜底直判，减少回退 VLM**：主机自检在评论区已检出 3 头像/3 展开链接/输入条，但 `pixel_state` 仍为「未命中(需 VLM)」，从机网络不稳时表现为卡住不动。修复：`_classify_pixel_state_arr` 在排除 dm/profile/dm_inbox 后，若右侧评论面板检出 ≥2 个成列头像且有展开链接或输入条，直接判 `comments`，不再调用远端 VLM。
   涉及：`core/douyin_worker.py`(_classify_pixel_state_arr)
+- **[排障] 从机一键诊断接口与小窗自动还原**：新增 `GET /api/diagnostics` 返回角色、中心库连通性、抖音窗口矩形/尺寸健康判断与最近 60 行日志，从机一条 curl 即可把结果发回主机分析；`browser.bring_douyin_to_front` 对「已在前台但尺寸过小」的窗口也强制走还原/最大化，不再因 is_frontmost 短路。
+  涉及：`api/router.py` `core/browser.py` `tests/test_screen_adaptation.py`(新增 1 例)
   涉及：`frontend/src/layouts/MainLayout.vue` `frontend/src/stores/account.ts` `README.md` `docs/新机迁移清单.md`
 
 ## v3.3.26 (2026-08-27)

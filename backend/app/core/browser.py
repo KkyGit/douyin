@@ -181,9 +181,13 @@ class BrowserController:
             return False
         try:
             if plat.is_frontmost(hwnd):
-                self._last_bring_failed = False
-                self._bring_fail_count = 0
-                return True
+                rect = self.get_douyin_window_rect()
+                # 前台但只剩标题栏/小窗（典型于最小化或窗口被拖小）也要走一次还原最大化
+                if rect and (rect[2] - rect[0]) >= 1000 and (rect[3] - rect[1]) >= 600:
+                    self._last_bring_failed = False
+                    self._bring_fail_count = 0
+                    return True
+                logger.warning("抖音窗口已在前台但尺寸过小(%s)，尝试还原/最大化", rect)
             now = time.monotonic()
             # 起点至少 8s：激活失败一次后，一个完整私信循环（≈6 步）内都不再重试
             backoff = (min(max(throttle, 8.0) * (2 ** self._bring_fail_count), 60.0)
