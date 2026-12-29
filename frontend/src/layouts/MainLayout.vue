@@ -129,9 +129,12 @@ function handleAccountChange(value: string) {
             ref="accountSelectRef"
             :model-value="accountStore.account"
             :prefix-icon="User"
-            placeholder="搜索或选择账号"
+            placeholder="选择或输入账号"
             filterable
-            no-match-text="无匹配账号"
+            allow-create
+            default-first-option
+            :reserve-keyword="false"
+            no-match-text="按回车使用输入的新账号"
             size="small"
             class="header-account__select"
             @change="handleAccountChange"
@@ -217,7 +220,7 @@ function handleAccountChange(value: string) {
   color: #909399;
 }
 .header-account__select {
-  width: 190px;
+  width: 220px;
 }
 .main-content {
   background-color: var(--bg-color, #f5f7fa);
