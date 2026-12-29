@@ -82,6 +82,8 @@
 - **[排障] 从机一键诊断接口与小窗自动还原**：新增 `GET /api/diagnostics` 返回角色、中心库连通性、抖音窗口矩形/尺寸健康判断与最近 60 行日志，从机一条 curl 即可把结果发回主机分析；`browser.bring_douyin_to_front` 对「已在前台但尺寸过小」的窗口也强制走还原/最大化，不再因 is_frontmost 短路。
   涉及：`api/router.py` `core/browser.py` `tests/test_screen_adaptation.py`(新增 1 例)
   涉及：`frontend/src/layouts/MainLayout.vue` `frontend/src/stores/account.ts` `README.md` `docs/新机迁移清单.md`
+- **[排障] 新增只移动鼠标的落点探针**：针对「主机可点击、从机完全不动」，新增 `POST /api/calibration/click-probe`，将归一化截图中心换算成屏幕坐标，调用系统光标移动后回读实际位置，返回 `target_screen/cursor_after/delta/mouse_move_ok/coordinate_scale`，全程不发送点击事件。以 ≤3px 偏差区分坐标/输入注入故障与后续点击事件故障；主机实测偏差 `[0,1]` 通过，从机结果可直接发回主机分析。
+  涉及：`api/calibration.py` `docs/新机迁移清单.md` `tests/test_screen_adaptation.py`(新增 2 例，全量 106 passed)
 
 ## v3.3.26 (2026-08-27)
 

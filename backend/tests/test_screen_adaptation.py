@@ -151,3 +151,87 @@ def test_diagnostics_reports_minimized_window(monkeypatch, tmp_path: Path):
     assert data["db"]["ok"] is True
     assert data["window"]["healthy"] is False
     assert "最小化" in data["window"]["hint"]
+
+
+def test_click_probe_moves_cursor_to_mapped_window_center(monkeypatch, tmp_path: Path):
+    """探针只移动光标，并确认换算后的屏幕坐标与实际光标位置一致。"""
+    shot = tmp_path / "dy_click_probe.png"
+    Image.new("RGB", (3024, 1000), (18, 18, 18)).save(shot)
+    moves = []
+
+    class FakeBrowser:
+        _calibrated_scale = 1.575
+
+        def find_douyin_window(self):
+            return 123
+
+        def bring_douyin_to_front(self):
+            return True
+
+        def take_douyin_screenshot(self, filename=None, quiet=False):
+            assert quiet is True
+            return str(shot)
+
+        def get_douyin_window_rect(self):
+            return (0, 0, 1920, 635)
+
+        def douyin_screenshot_to_screen(self, x, y):
+            assert (x, y) == (1512, 500)
+            return 960, 317
+
+    monkeypatch.setattr("app.api.calibration.BrowserController", FakeBrowser)
+    monkeypatch.setattr("app.api.calibration.time.sleep", lambda _: None)
+    monkeypatch.setattr("app.core.platform.cursor_pos", lambda: moves[-1] if moves else (10, 20))
+    monkeypatch.setattr("app.core.platform.set_cursor_pos", lambda x, y: moves.append((x, y)))
+    monkeypatch.setattr(
+        "app.core.platform.click",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("探针不应发送点击")),
+    )
+
+    resp = client.post("/api/calibration/click-probe")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["ok"] is True
+    assert data["mouse_move_ok"] is True
+    assert data["target_screen"] == [960, 317]
+    assert data["cursor_before"] == [10, 20]
+    assert data["cursor_after"] == [960, 317]
+    assert data["delta"] == [0, 0]
+    assert moves == [(960, 317)]
+
+
+def test_click_probe_reports_cursor_injection_failure(monkeypatch, tmp_path: Path):
+    """实际光标与目标不一致时明确返回偏差，不能误报自检通过。"""
+    shot = tmp_path / "dy_click_probe.png"
+    Image.new("RGB", (3024, 1000), (18, 18, 18)).save(shot)
+
+    class FakeBrowser:
+        _calibrated_scale = 1.575
+
+        def find_douyin_window(self):
+            return 123
+
+        def bring_douyin_to_front(self):
+            return True
+
+        def take_douyin_screenshot(self, filename=None, quiet=False):
+            return str(shot)
+
+        def get_douyin_window_rect(self):
+            return (0, 0, 1920, 635)
+
+        def douyin_screenshot_to_screen(self, x, y):
+            return 960, 317
+
+    monkeypatch.setattr("app.api.calibration.BrowserController", FakeBrowser)
+    monkeypatch.setattr("app.api.calibration.time.sleep", lambda _: None)
+    monkeypatch.setattr("app.core.platform.cursor_pos", lambda: (900, 300))
+    monkeypatch.setattr("app.core.platform.set_cursor_pos", lambda x, y: None)
+
+    resp = client.post("/api/calibration/click-probe")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["ok"] is False
+    assert data["mouse_move_ok"] is False
+    assert data["delta"] == [60, 17]
+    assert "权限" in data["hints"][0]

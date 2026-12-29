@@ -3,6 +3,8 @@
 截一张当前抖音窗口图，跑一遍所有关键像素检测器，输出命中数与建议，
 用于新机迁移时快速确认分辨率/缩放/DPI 是否适配，而不用先跑真实任务。
 """
+import sys
+import time
 from pathlib import Path
 
 import numpy as np
@@ -87,4 +89,57 @@ def check_calibration() -> dict:
         "window_health": window_health,
         "detections": detections,
         "hints": hints,
+    }
+
+
+@router.post("/click-probe")
+def click_probe() -> dict:
+    """鼠标落点自检：只移动光标、不点击，验证「截图坐标→屏幕坐标」与输入注入是否正常"""
+    from app.core import platform as plat
+
+    browser = BrowserController()
+    hwnd = browser.find_douyin_window()
+    if not hwnd:
+        return {"ok": False, "error": "未找到抖音窗口，请先打开抖音电脑版并停在视频流界面"}
+    browser.bring_douyin_to_front()
+    shot = browser.take_douyin_screenshot(filename="dy_click_probe.png", quiet=True)
+    rect = browser.get_douyin_window_rect()
+    if not shot or not rect:
+        return {"ok": False, "error": "无法读取抖音窗口矩形或截图", "window_rect": list(rect) if rect else None}
+
+    with Image.open(shot) as img:
+        sw, sh = img.size
+    # 以窗口中心为探针目标，避免落在任何按钮上
+    sx, sy = sw // 2, sh // 2
+    tx, ty = browser.douyin_screenshot_to_screen(sx, sy)
+    before = plat.cursor_pos()
+    plat.set_cursor_pos(tx, ty)
+    time.sleep(0.15)
+    after = plat.cursor_pos()
+    delta = (abs(after[0] - tx), abs(after[1] - ty)) if after else None
+    move_ok = bool(delta and delta[0] <= 3 and delta[1] <= 3)
+    rect_w, rect_h = rect[2] - rect[0], rect[3] - rect[1]
+
+    hints: list[str] = []
+    if not move_ok:
+        hints.append(
+            "光标未移动到预期坐标：请让后端与抖音以同一权限运行（抖音若以管理员启动，后端也要管理员），"
+            "关闭远程桌面/锁屏/休眠，确认 Windows 显示缩放 100%，并检查是否有安全软件拦截鼠标注入"
+        )
+    if rect_h < 600:
+        hints.append("抖音窗口高度异常，请先点任务栏图标还原并最大化")
+    return {
+        "ok": move_ok,
+        "platform": sys.platform,
+        "screenshot_size": [sw, sh],
+        "window_rect": list(rect),
+        "window_size": [rect_w, rect_h],
+        "coordinate_scale": browser._calibrated_scale,
+        "target_screen": [tx, ty],
+        "cursor_before": list(before) if before else None,
+        "cursor_after": list(after) if after else None,
+        "delta": list(delta) if delta else None,
+        "mouse_move_ok": move_ok,
+        "hints": hints,
+        "note": "仅移动光标做探针，未点击任何按钮",
     }
