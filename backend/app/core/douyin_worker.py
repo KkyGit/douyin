@@ -1805,18 +1805,32 @@ class DouyinWorker:
         y0, y1 = int(h * 0.08), int(h * 0.97)
         if y1 <= y0 or x1 <= x0:
             return []
+        from scipy import ndimage
+
+        # 新版侧栏在评论面板左侧还有「AI/作者」操作列，其 AI 图标是圆角方块，
+        # 会被当成单个头像并导致点到 AI。先按垂直亮度跃降定位评论面板左边界，
+        # 只在面板内部找头像；找不到明显边界时保留原宽搜索范围。
+        lim = min(int(w * 0.38), w)
+        if lim > 40:
+            lum = arr[int(h * 0.12):int(h * 0.90), :lim].mean(axis=(0, 2))
+            sm = ndimage.uniform_filter1d(lum, size=15)
+            if sm.size > 30:
+                drops = sm[:-15] - sm[15:]
+                idx = int(np.argmax(drops))
+                if drops[idx] > 35 and sm[idx] > 65 and sm[idx + 15] < 65:
+                    x0 = max(x0, idx + 18)
+        if x1 <= x0:
+            return []
         sub = arr[y0:y1, x0:x1].astype(np.int16)
         bg = np.median(sub.reshape(-1, 3), axis=0)
         mask = (np.abs(sub - bg).max(axis=2) > 25) & (sub.max(axis=2) > 45)
         if not mask.any():
             return []
-        from scipy import ndimage
-
         labels, num = ndimage.label(mask, structure=np.ones((3, 3), dtype=int))
         if num == 0:
             return []
-        min_side = max(16, int(w * 0.05))
-        max_side = int(w * 0.10)
+        min_side = max(16, int(w * 0.04))
+        max_side = int(w * 0.12)
         blobs: list[tuple[int, int]] = []
         for sl in ndimage.find_objects(labels):
             if sl is None:

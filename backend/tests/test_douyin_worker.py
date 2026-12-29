@@ -2207,6 +2207,27 @@ def test_detect_comment_avatars_shifted_and_indented_columns():
     assert sum(abs(x - 210) <= 8 for x, _ in got) == 2
 
 
+def test_detect_comment_avatars_excludes_ai_action_column():
+    """新版侧栏的 AI 图标位于评论面板左侧浅色操作栏，不能被当成评论头像点击"""
+    import numpy as np
+    from PIL import Image, ImageDraw
+
+    crop = Image.new("RGB", (908, 1674), (30, 32, 40))
+    draw = ImageDraw.Draw(crop)
+    # 操作栏与视频底色为浅棕色，评论面板从 x≈180 开始
+    draw.rectangle((0, 0, 180, 1674), fill=(150, 110, 85))
+    draw.rounded_rectangle((52, 524, 106, 574), radius=12, fill=(210, 205, 195))
+    # 真实评论头像列：约 91x91，与 AI 图标同高度也有一个
+    for cy, color in ((235, (210, 180, 60)), (558, (170, 190, 210)),
+                      (880, (90, 100, 130)), (1195, (160, 120, 90))):
+        draw.ellipse((198, cy - 45, 289, cy + 45), fill=color)
+
+    got = DouyinWorker._detect_comment_avatars_arr(None, np.asarray(crop))
+    assert len(got) == 4
+    assert all(230 <= x <= 256 for x, _ in got), got
+    assert [y for _x, y in got] == [235, 558, 880, 1195]
+
+
 def test_dm_panel_classification_needs_combined_signature():
     """私信面板必须同时有返回箭头 + 标题栏 X，单独输入条或顶部 X 都不判 dm"""
     import numpy as np

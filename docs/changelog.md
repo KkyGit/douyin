@@ -89,6 +89,9 @@
   涉及：`core/platform.py`(_grab_window_cli/grab_window_direct) `tests/test_screen_adaptation.py`(新增 1 例)
 - **[视频] 新版「听抖音」导致评论图标误选收藏**：旧检测假定 5 个图标时第 3 个必为评论；新版候选变为 [爱心,评论,收藏,分享,听抖音]，实测误返回收藏 `(2934,1027)`。修复：优先按评论气泡轮廓内 3 个圆点孔洞识别，与相邻图标互斥，旧版简化图标才按顺序兜底；真实外接屏截图命中评论 `(2933,861)`。
   涉及：`core/douyin_worker.py`(_detect_feed_comment_icon_arr) `tests/test_douyin_worker.py`(更新 1 例，全量 107 passed)
+- **[评论] 新版侧栏 AI 图标被误当评论头像**：外接屏实测点击「蕴生」头像落到了 AI 按钮 `(2195,549)`。根因：评论裁剪从 0.7w 起同时包含浅色操作栏与深色评论面板，AI 圆角方块 54x50 被判成唯一头像，而真实头像约 91x91 超过旧上限 90px；VLM 按最近邻配对到假头像。修复：按垂直亮度跃降自动定位评论面板左边界并在面板内搜索，头像尺寸上限放宽到 12%、下限 4%；真实截图检出 4 个评论头像且排除 AI。
+  教训：评论头像检测必须先隔离面板边界，不能让面板外的功能图标参与头像配对
+  涉及：`core/douyin_worker.py`(_detect_comment_avatars_arr) `tests/test_douyin_worker.py`(新增 1 例，全量 108 passed)
 
 ## v3.3.26 (2026-08-27)
 
