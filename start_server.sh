@@ -38,8 +38,9 @@ case "${1:-start}" in
       exit 1
     fi
     load_key
-    echo "启动后端服务（http://127.0.0.1:$PORT）..."
-    exec python -m uvicorn app.main:app --host 127.0.0.1 --port "$PORT"
+    HOST="${HOST:-127.0.0.1}"  # 多机汇总时设 HOST=0.0.0.0 允许从机上报
+    echo "启动后端服务（http://$HOST:$PORT）..."
+    exec python -m uvicorn app.main:app --host "$HOST" --port "$PORT"
     ;;
   stop)
     PIDS="$(lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -t 2>/dev/null || true)"
