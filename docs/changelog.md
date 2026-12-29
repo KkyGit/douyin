@@ -92,6 +92,9 @@
 - **[评论] 新版侧栏 AI 图标被误当评论头像**：外接屏实测点击「蕴生」头像落到了 AI 按钮 `(2195,549)`。根因：评论裁剪从 0.7w 起同时包含浅色操作栏与深色评论面板，AI 圆角方块 54x50 被判成唯一头像，而真实头像约 91x91 超过旧上限 90px；VLM 按最近邻配对到假头像。修复：按垂直亮度跃降自动定位评论面板左边界并在面板内搜索，头像尺寸上限放宽到 12%、下限 4%；真实截图检出 4 个评论头像且排除 AI。
   教训：评论头像检测必须先隔离面板边界，不能让面板外的功能图标参与头像配对
   涉及：`core/douyin_worker.py`(_detect_comment_avatars_arr) `tests/test_douyin_worker.py`(新增 1 例，全量 108 passed)
+- **[前置] macOS 一键启动后未能切到抖音前台**：后台终端里 `NSRunningApplication.activateWithOptions_` 常被系统拒绝，且按中文应用名发 AppleScript 不可靠。修复：`bring_to_front` 读取进程 Bundle ID，依次尝试原生激活、`open -b <Bundle ID>`、`tell application id "<Bundle ID>" to activate`，并轮询确认 `frontmostApplication` 真正切到目标 pid；对沙箱拦截导致 `subprocess.run` 无返回的情况记录明确警告，不再盲目点击窗口顶边。
+  教训：后台进程激活 GUI 应以 Bundle ID 为准，且必须回读前台 pid 验证；被沙箱拦截的环境要从用户自己的终端启动后端
+  涉及：`core/platform.py`(_MacBackend.bring_to_front/_wait_frontmost) `tests/test_screen_adaptation.py`(新增 1 例，全量 109 passed)
 
 ## v3.3.26 (2026-08-27)
 

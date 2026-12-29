@@ -259,3 +259,70 @@ def test_mac_window_capture_omits_shadow_for_coordinate_alignment(monkeypatch, t
     assert len(commands) == 2
     for cmd in commands:
         assert cmd[:4] == ["screencapture", "-o", "-l", "123"]
+
+
+def test_mac_bring_to_front_uses_bundle_id_when_background_activation_fails(monkeypatch):
+    """后台终端直接 activate 被拒时，改用 open -b Bundle ID 激活抖音客户端。"""
+    import sys
+    import types
+    from app.core import platform as plat
+
+    target_pid, other_pid, wid = 680, 670, 2724
+    opened = False
+    commands = []
+
+    class FakeApp:
+        def bundleIdentifier(self):
+            return "com.bytedance.douyin.desktop"
+
+        def unhide(self):
+            return True
+
+        def activateWithOptions_(self, _opts):
+            return True
+
+    class FakeFront:
+        def __init__(self, pid):
+            self.pid = pid
+
+        def processIdentifier(self):
+            return self.pid
+
+        def localizedName(self):
+            return "抖音" if self.pid == target_pid else "WorkBuddy Code CN"
+
+    class FakeWorkspace:
+        def frontmostApplication(self):
+            return FakeFront(target_pid if opened else other_pid)
+
+    fake_appkit = types.SimpleNamespace(
+        NSApplicationActivateAllWindows=1,
+        NSApplicationActivateIgnoringOtherApps=2,
+        NSRunningApplication=types.SimpleNamespace(
+            runningApplicationWithProcessIdentifier_=lambda _pid: FakeApp()
+        ),
+        NSWorkspace=types.SimpleNamespace(
+            sharedWorkspace=lambda: FakeWorkspace()
+        ),
+    )
+
+    def fake_run(cmd, **kwargs):
+        nonlocal opened
+        commands.append(cmd)
+        opened = True
+        return None
+
+    monkeypatch.setitem(sys.modules, "AppKit", fake_appkit)
+    monkeypatch.setattr(plat.subprocess, "run", fake_run)
+    monkeypatch.setattr(plat.time, "sleep", lambda _: None)
+
+    backend = object.__new__(plat._MacBackend)
+    backend._wid_pid_cache = {}
+    backend._all_windows = lambda include_all=False: [{
+        "kCGWindowNumber": wid,
+        "kCGWindowOwnerName": "抖音",
+        "kCGWindowOwnerPID": target_pid,
+    }]
+
+    assert backend.bring_to_front(wid) is True
+    assert commands == [["open", "-b", "com.bytedance.douyin.desktop"]]

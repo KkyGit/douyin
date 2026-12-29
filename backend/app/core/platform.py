@@ -467,32 +467,82 @@ class _MacBackend:
                 return False
             ws = NSWorkspace.sharedWorkspace()
             opts = NSApplicationActivateIgnoringOtherApps | NSApplicationActivateAllWindows
-            # 快速尝试：激活后短轮询确认前台；失败最多再补一次 osascript（短超时），
-            # 不再长等——本机即使 frontmostApplication 判定失败，点击仍能落到目标窗口。
+            bundle_id = app.bundleIdentifier()
+            # NSRunningApplication.activateWithOptions_ 从后台终端调用可能被 macOS 拒绝，
+            # 改用 `open -b <Bundle ID>` 触发系统激活（不依赖 AppleScript 自动化权限），
+            # 再短轮询确认真正切到目标应用；仍失败才退回 osascript。
             for attempt in range(2):
                 try:
                     app.unhide()
                 except Exception:
                     pass
                 app.activateWithOptions_(opts)
-                for _ in range(4):
-                    front = ws.frontmostApplication()
-                    if front is not None and int(front.processIdentifier()) == pid:
+                if self._wait_frontmost(ws, pid):
+                    return True
+                if attempt == 0:
+                    cmd = (["open", "-b", bundle_id] if bundle_id
+                           else (["open", "-a", owner] if owner else None))
+                    if cmd:
+                        try:
+                            res = subprocess.run(
+                                cmd, capture_output=True, text=True, timeout=2.0
+                            )
+                            if res is None:
+                                logger.warning(
+                                    "open 激活应用无返回(%s)：可能被当前沙箱/后台运行环境拦截", cmd
+                                )
+                            elif res.returncode != 0:
+                                logger.warning(
+                                    "open 激活应用返回失败(%s): rc=%s stderr=%s",
+                                    cmd, res.returncode, res.stderr.strip(),
+                                )
+                        except Exception as e:
+                            logger.warning("open 激活应用失败(%s): %s", cmd, e)
+                        if self._wait_frontmost(ws, pid):
+                            return True
+                    # AppleScript 优先用 Bundle ID，避免中文应用名匹配不到
+                    scripts = []
+                    if bundle_id:
+                        scripts.append(f'tell application id "{bundle_id}" to activate')
+                    if owner:
+                        scripts.append(f'tell application "{owner}" to activate')
+                    for script in scripts:
+                        try:
+                            res = subprocess.run(
+                                ["osascript", "-e", script],
+                                capture_output=True, text=True, timeout=1.5,
+                            )
+                            if res is None:
+                                logger.warning("AppleScript 激活无返回：可能被运行环境拦截")
+                            elif res.returncode != 0:
+                                logger.warning(
+                                    "AppleScript 激活失败: rc=%s stderr=%s",
+                                    res.returncode, res.stderr.strip(),
+                                )
+                        except Exception as e:
+                            logger.warning("AppleScript 激活异常: %s", e)
+                        if self._wait_frontmost(ws, pid):
+                            return True
+                    if self._wait_frontmost(ws, pid):
                         return True
-                    time.sleep(0.05)
-                if attempt == 0 and owner:
-                    # System Events 自动化权限可能不可用；直接让目标应用 activate
-                    try:
-                        subprocess.run(
-                            ["osascript", "-e", f'tell application "{owner}" to activate'],
-                            capture_output=True, text=True, timeout=1.0,
-                        )
-                    except Exception:
-                        pass
+            front = ws.frontmostApplication()
+            logger.warning(
+                "前置窗口失败(wid=%s, pid=%s)，当前前台=%s", wid, pid,
+                front.localizedName() if front else None,
+            )
             return False
         except Exception as e:
             logger.warning("前置窗口失败(wid=%s): %s", wid, e)
             return False
+
+    @staticmethod
+    def _wait_frontmost(ws, pid: int, tries: int = 4) -> bool:
+        for _ in range(tries):
+            front = ws.frontmostApplication()
+            if front is not None and int(front.processIdentifier()) == pid:
+                return True
+            time.sleep(0.05)
+        return False
 
     def get_window_rect(self, wid: int) -> tuple[int, int, int, int]:
         s = self.get_window_scale(0)
