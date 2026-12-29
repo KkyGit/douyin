@@ -61,6 +61,8 @@
   涉及：`api/logs.py`(新增) `api/router.py` `frontend/src/views/Logs.vue`(新增) `frontend/src/router/index.ts` `frontend/src/layouts/MainLayout.vue` `tests/test_logs_api.py`(新增 2 例)
 - **[日志] 新增用户操作流水**：昵称/点击按钮/判断结果/私信内容/最终结论原本散落在 STEP、action、校验等多条日志里难以对照。在 `douyin_worker.py` 增加 `_flow_start/_flow_add/_flow_skip/_log_flow`，每个用户按关键节点输出 `[流水] 用户=「X」 | 按钮=... | 判断=... | 私信=... | 结果=...`（覆盖未点击跳过、头像、私信按钮、会话行、身份/发布日期/对象校验、发送按钮、红色感叹号失败与成功）；实时日志页新增「操作流水」表格视图按列展示。
   涉及：`douyin_worker.py`(_log_flow/_flow_start/_flow_add/_flow_skip 及各动作节点) `frontend/src/views/Logs.vue` `tests/test_douyin_worker.py`（新增 1 例）
+- **[多机] 各机独立点击 + 增量汇总到主电脑**：新增 `POST /api/sync/ingest` 与 `GET /api/sync/status`，两业务表加 `sync_key` 唯一索引（`machine_id:table:remote_id`）保证幂等，并映射从机 `click_event_id` 到主库 id；新增零依赖从机上报脚本 `sync_report.py`（按 id 游标增量上报，支持 `--once`/`--interval`/`--token`），主库历史/统计/报表直接汇总展示。可选 `SYNC_TOKEN` 鉴权。
+  涉及：`api/sync.py`(新增) `api/router.py` `models/database.py` `sync_report.py`(新增) `README.md` `.gitignore` `tests/test_sync_api.py`(新增 2 例)
 
 ## v3.3.26 (2026-08-27)
 

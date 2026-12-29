@@ -132,6 +132,24 @@ douyin:
 - 历史记录 `/api/stats/events` 返回 `account` 字段，并支持 `account` 过滤，便于后续按账号查看与汇总。
 - 历史旧数据没有账号值，不会命中任何具名账号的去重查询。
 
+## 多机运行与数据汇总
+
+每台电脑各自运行本项目（各自登录抖音客户端，鼠标/截图都发生在本机），由从机定时把增量记录上报到主电脑统一汇总：
+
+1. 主电脑保持后端运行（`./start_server.sh start`），记录局域网 IP（如 `192.168.1.200`）。可选在 main 电脑设置 `SYNC_TOKEN` 环境变量开启上报鉴权。
+2. 每台从机 `git clone` 本项目，按「快速开始」装好依赖和 `.env.local`，正常启动任务；从机用不同 `account` 标识区分（如 `account_a`、`account_b`）。
+3. 从机运行上报脚本（只用标准库，支持 macOS / Windows / Linux）：
+
+```bash
+python sync_report.py --server http://192.168.1.200:8088 --machine-id mac-02 --interval 60
+# 或部分内网隔离场景先单次上报验证
+python sync_report.py --server http://192.168.1.200:8088 --machine-id mac-02 --once
+```
+
+若主电脑设置了 `SYNC_TOKEN`，从机追加 `--token <同一令牌>`。
+
+主库按 `machine_id:table:remote_id` 生成 `sync_key` 幂等去重（重复上报不会产生重复记录），同时把从机的 `click_event_id` 映射到主库自增 id；主电脑的历史、今日统计、报表直接展示合并后的数据。`GET /api/sync/status` 可查看各从机已汇总条数。当前去重与每日上限仍是各从机本地口径，如需全局去重可在后续接入主库查询。
+
 ## 兜底与边界处理
 
 页面-动作契约（`PAGE_ACTION_CONTRACT`）明确每个界面只允许执行对应动作，越界先纠正再继续：

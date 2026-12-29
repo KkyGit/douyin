@@ -98,10 +98,16 @@ CREATE INDEX IF NOT EXISTS idx_douyin_click_events_account
     ON douyin_click_events(account);
 CREATE INDEX IF NOT EXISTS idx_douyin_messages_account
     ON douyin_messages(account);
+-- 多机汇总幂等键：本机数据 sync_key 为 NULL，从机上报按 machine_id:table:remote_id 去重
+CREATE UNIQUE INDEX IF NOT EXISTS idx_douyin_click_events_sync_key
+    ON douyin_click_events(sync_key) WHERE sync_key IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_douyin_messages_sync_key
+    ON douyin_messages(sync_key) WHERE sync_key IS NOT NULL;
 """
 
 # 老版本 douyin_click_events 缺少的列 -> SQLite 列定义
 _DOUYIN_CLICK_MIGRATION_COLUMNS = {
+    "sync_key": "TEXT",
     "account": "TEXT DEFAULT ''",
     "video_index": "INTEGER DEFAULT 1",
     "intent_keyword": "TEXT",
@@ -110,6 +116,7 @@ _DOUYIN_CLICK_MIGRATION_COLUMNS = {
 
 # 老版本 douyin_messages 缺少的列 -> SQLite 列定义
 _DOUYIN_MESSAGE_MIGRATION_COLUMNS = {
+    "sync_key": "TEXT",
     "account": "TEXT DEFAULT ''",
     "click_event_id": "INTEGER",
     "normalized_username": "TEXT",

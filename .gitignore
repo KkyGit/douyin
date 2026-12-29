@@ -17,6 +17,7 @@ frontend/vite.config.js
 frontend/vite.config.d.ts
 
 # 运行时数据
+sync_state.json
 backend/data/*.db
 backend/data/screenshots/
 backend/logs/*
