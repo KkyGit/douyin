@@ -2227,6 +2227,37 @@ def test_detect_comment_avatars_excludes_ai_action_column():
     assert all(230 <= x <= 256 for x, _ in got), got
     assert [y for _x, y in got] == [235, 558, 880, 1195]
 
+    # 左侧亮度边界不明显时，仍要靠最小尺寸排除 54x50 的 AI 图标
+    dark = Image.new("RGB", (908, 1674), (30, 32, 40))
+    ddark = ImageDraw.Draw(dark)
+    ddark.rounded_rectangle((52, 524, 106, 574), radius=12, fill=(210, 205, 195))
+    for cy, color in ((235, (210, 180, 60)), (558, (170, 190, 210)),
+                      (880, (90, 100, 130)), (1195, (160, 120, 90))):
+        ddark.ellipse((198, cy - 45, 289, cy + 45), fill=color)
+    got_dark = DouyinWorker._detect_comment_avatars_arr(None, np.asarray(dark))
+    assert len(got_dark) == 4
+    assert all(230 <= x <= 256 for x, _ in got_dark), got_dark
+
+
+def test_expand_link_vlm_fallback_rejects_ai_panel_coordinate(monkeypatch):
+    """VLM 把 AI 回答区误报成展开链接时，必须拒绝点击而不是打开 AI 面板"""
+    from PIL import Image
+
+    crop = tempfile.TemporaryDirectory()
+    crop_path = Path(crop.name) / "crop.png"
+    Image.new("RGB", (908, 1674), (30, 32, 40)).save(crop_path)
+
+    w, vlm, _, _ = make_worker()
+    monkeypatch.setattr(w, "_detect_comment_avatars_arr", lambda arr: [])
+    monkeypatch.setattr(w, "_detect_comment_expand_links_arr", lambda arr, avatars: [])
+    vlm.find_douyin_element.return_value = {"found": True, "center": [2640, 320]}
+    clicks = []
+    w._click = lambda x, y, desc: clicks.append((x, y, desc))
+
+    assert w._try_expand_replies("/tmp/dy.png", [549], str(crop_path), 2116, 0) is False
+    assert clicks == []
+    crop.cleanup()
+
 
 def test_dm_panel_classification_needs_combined_signature():
     """私信面板必须同时有返回箭头 + 标题栏 X，单独输入条或顶部 X 都不判 dm"""

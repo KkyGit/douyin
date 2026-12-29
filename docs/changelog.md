@@ -95,6 +95,9 @@
 - **[前置] macOS 一键启动后未能切到抖音前台**：后台终端里 `NSRunningApplication.activateWithOptions_` 常被系统拒绝，且按中文应用名发 AppleScript 不可靠。修复：`bring_to_front` 读取进程 Bundle ID，依次尝试原生激活、`open -b <Bundle ID>`、`tell application id "<Bundle ID>" to activate`，并轮询确认 `frontmostApplication` 真正切到目标 pid；对沙箱拦截导致 `subprocess.run` 无返回的情况记录明确警告，不再盲目点击窗口顶边。
   教训：后台进程激活 GUI 应以 Bundle ID 为准，且必须回读前台 pid 验证；被沙箱拦截的环境要从用户自己的终端启动后端
   涉及：`core/platform.py`(_MacBackend.bring_to_front/_wait_frontmost) `tests/test_screen_adaptation.py`(新增 1 例，全量 109 passed)
+- **[评论] AI 面板再次诱发展开链接与头像误点**：像素未找到展开链接时，VLM 把 AI 回答区 `(2640,320)` 误判为「展开N条回复」并打开 AI 面板；随后面板左侧 AI 图标 `(78,549)` 仍被当成头像，导致「莫须有」点错。修复：VLM 展开坐标必须落在裁剪区 X 20%~50%、Y 20%~95% 的真实评论列表区域；评论头像最小尺寸从 4%w 提到 6.5%w，排除约 54px 操作栏图标而保留 ≥63px 真实头像。
+  教训：AI 面板与评论面板相邻时，语义兜底也必须有区域约束；不能只靠亮度边界区分头像列
+  涉及：`core/douyin_worker.py`(_try_expand_replies/_detect_comment_avatars_arr) `tests/test_douyin_worker.py`(新增/更新 2 例，全量 110 passed)
 
 ## v3.3.26 (2026-08-27)
 

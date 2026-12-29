@@ -1807,9 +1807,9 @@ class DouyinWorker:
             return []
         from scipy import ndimage
 
-        # 新版侧栏在评论面板左侧还有「AI/作者」操作列，其 AI 图标是圆角方块，
-        # 会被当成单个头像并导致点到 AI。先按垂直亮度跃降定位评论面板左边界，
-        # 只在面板内部找头像；找不到明显边界时保留原宽搜索范围。
+        # 新版侧栏在评论面板左侧还有「AI/作者」操作列，其 AI 图标圆角方块
+        # 会被当成头像并导致点到 AI。先按垂直亮度跃降定位评论面板左边界；
+        # 同时下方用 6.5%w 的最小尺寸排除约 54px 的 AI 图标（真实头像≥63px）。
         lim = min(int(w * 0.38), w)
         if lim > 40:
             lum = arr[int(h * 0.12):int(h * 0.90), :lim].mean(axis=(0, 2))
@@ -1829,7 +1829,7 @@ class DouyinWorker:
         labels, num = ndimage.label(mask, structure=np.ones((3, 3), dtype=int))
         if num == 0:
             return []
-        min_side = max(16, int(w * 0.04))
+        min_side = max(16, int(w * 0.065))
         max_side = int(w * 0.12)
         blobs: list[tuple[int, int]] = []
         for sl in ndimage.find_objects(labels):
@@ -3324,12 +3324,18 @@ class DouyinWorker:
                 cx, cy = int(loc["center"][0]), int(loc["center"][1])
             except (TypeError, ValueError, IndexError):
                 return False
-            # VLM 兜底也拒绝落在头像列（裁剪宽 20% 以内）的坐标
+            # VLM 兜底只在真实评论列表区域采信：
+            # 左侧 20% 是头像/操作栏，右侧超过 50% 或顶部 20% 多为 AI 回答区，
+            # 误点会打开 AI 面板而不是展开回复。
             try:
                 with Image.open(crop_path) as img:
-                    crop_w = img.width
-                if cx - ox < crop_w * 0.20:
-                    logger.warning("展开链接 VLM 坐标 (%d,%d) 落在头像列，放弃点击", cx, cy)
+                    crop_w, crop_h = img.size
+                rx, ry = cx - ox, cy - oy
+                if not (crop_w * 0.20 <= rx <= crop_w * 0.50
+                        and crop_h * 0.20 <= ry <= crop_h * 0.95):
+                    logger.warning(
+                        "展开链接 VLM 坐标 (%d,%d) 落在评论列表区域外，放弃点击", cx, cy
+                    )
                     return False
             except Exception:
                 pass
