@@ -1967,6 +1967,15 @@ def test_detect_comment_expand_links_arr():
     assert len(links) == 1
     assert 290 <= links[0][0] <= 350 and 485 <= links[0][1] <= 505
 
+    # 外接屏新版面板右移：横线 x=308..364(0.37w)、文字 x=385..560
+    wide = np.full((1674, 908, 3), 24, dtype=np.uint8)
+    wide[542:545, 308:365] = 120
+    wide[530:555, 385:560] = 150
+    wide[1590:1605, 300:600] = 70  # 底部输入框，不应命中
+    wide_links = DouyinWorker._detect_comment_expand_links_arr(None, wide, [(243, 640)])
+    assert len(wide_links) == 1
+    assert 440 <= wide_links[0][0] <= 510 and 535 <= wide_links[0][1] <= 550
+
 
 def test_expand_uses_pixel_link_not_vlm_avatar(monkeypatch):
     """像素识别到展开链接时不采信 VLM 漂到头像上的坐标"""

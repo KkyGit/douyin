@@ -3218,8 +3218,8 @@ class DouyinWorker:
         h, w = arr.shape[:2]
         gray = arr.mean(axis=2)
         mask = (gray > 55) & (gray < 210)
-        lx0, lx1 = int(w * 0.14), int(w * 0.30)
-        y0, y1 = int(h * 0.04), int(h * 0.96)
+        lx0, lx1 = int(w * 0.14), int(w * 0.46)
+        y0, y1 = int(h * 0.04), int(h * 0.92)
         if lx1 <= lx0 or y1 <= y0:
             return []
 
@@ -3238,10 +3238,10 @@ class DouyinWorker:
                     a = v
                 b = v
             segs.append((a, b))
-            # 真实展开横线实测宽 52px(0.057w)，落在 crop x≈176..227；
-            # 头像圆上缘/文字碎片多是 30~42px，按宽度和 x 区间排除。
-            min_w, max_w = max(30, int(w * 0.048)), int(w * 0.09)
-            band0, band1 = int(w * 0.16), int(w * 0.27)
+            # 主机旧布局横线 x≈176..227(0.22w)，外接屏新版面板右移后
+            # 横线 x≈308..364(0.37w)，统一放宽横线带并用细厚度/头像互斥排除误检。
+            min_w, max_w = max(30, int(w * 0.045)), int(w * 0.10)
+            band0, band1 = int(w * 0.16), int(w * 0.45)
             return [
                 (a, b) for a, b in segs
                 if min_w <= b - a + 1 <= max_w
@@ -3273,7 +3273,13 @@ class DouyinWorker:
                     continue
                 cx = rx0 + (int(xs2.min()) + int(xs2.max())) // 2
                 cy = ry0 + (int(ys2.min()) + int(ys2.max())) // 2
-                # 展开链接所在行不会有评论头像（同一 y 的多是头像圆上缘误检）
+                # 真实横线不会紧贴评论头像圆（x+y 双向排除头像边缘误检）
+                line_x = lx0 + (a + b) // 2
+                if any(
+                    abs(line_x - ax) <= 80 and abs(ly - ay) <= 60
+                    for ax, ay in (avatar_centers or [])
+                ):
+                    continue
                 if any(abs(cy - ay) <= 35 for ay in avatar_ys):
                     continue
                 links.append((cx, cy))
@@ -3331,7 +3337,7 @@ class DouyinWorker:
                 with Image.open(crop_path) as img:
                     crop_w, crop_h = img.size
                 rx, ry = cx - ox, cy - oy
-                if not (crop_w * 0.20 <= rx <= crop_w * 0.50
+                if not (crop_w * 0.20 <= rx <= crop_w * 0.55
                         and crop_h * 0.20 <= ry <= crop_h * 0.95):
                     logger.warning(
                         "展开链接 VLM 坐标 (%d,%d) 落在评论列表区域外，放弃点击", cx, cy
