@@ -68,6 +68,8 @@
 - **[多机/数据库] Docker PostgreSQL 中心库直连（替代本机数据库与定时汇总）**：主电脑用 `docker-compose.yml` 起 `postgres:16`（容器 `douyin_center_db`，卷 `douyin_pgdata`，端口 5432），各机 `.env.local` 配同一条 `DATABASE_URL` 直连主库，关键词/话术仍各机本地独立。修复：`models/database.py` 增加 SQLAlchemy 引擎与幂等建表，`?` 占位符转 `:p0/:p1`、SQLite `date()`/`datetime('now','localtime',?)` 改写为通用参数范围查询、PostgreSQL INSERT 用 `RETURNING id` 拿自增 id、replied/converted 用 0/1 整数避免 boolean=integer 报错；中心库模式下 `/api/sync/ingest` 禁用上报；启动脚本 `start_server.sh`/`start_server.ps1` 读取 `DATABASE_URL`；补 `.env.example` 并重写 README 与迁移清单。
   教训：跨 SQLite/PostgreSQL 不能只换占位符，日期函数、布尔比较、自增 id 返回三处最易在 PostgreSQL 报错；中心库直连后全局去重即时生效，不再需要 `sync_report.py`
   涉及：`docker-compose.yml`(新增) `.env.example`(新增) `models/database.py` `api/sync.py` `start_server.sh` `start_server.ps1` `requirements.txt` `README.md` `docs/新机迁移清单.md` `tests/test_center_db.py`(新增 4 例)
+- **[文档] 迁移清单补充运维与多机口径**：补主机固定 IP / Docker 开机自启 / 主机不休眠 / 5432 端口冲突改映射 / pg_dump 备份恢复；明确前端关键词配置优先级、`account` 与抖音登录账号一一对应、同账号跨机共享去重、各机时区统一 `Asia/Shanghai`、从机连通性验证需先 `cd backend`。
+  涉及：`README.md` `docs/新机迁移清单.md`
 
 ## v3.3.26 (2026-08-27)
 

@@ -144,7 +144,7 @@ DB_PASSWORD=<强密码> docker compose up -d
 docker compose ps        # 期望 douyin_center_db 状态 healthy
 ```
 
-   主电脑防火墙放行 TCP `5432`（仅可信内网），记录局域网 IP（如 `192.168.1.200`）。
+   主电脑防火墙放行 TCP `5432`（仅可信内网），固定局域网 IP（如 `192.168.1.200`），Docker/OrbStack 设为开机自启且主机不要休眠（主机离线时从机无法写库）。
 
 2. 主电脑与每台从机的 `.env.local` 填入同一条中心库地址和各自的 DeepSeek 密钥：
 
@@ -153,7 +153,7 @@ DEEPSEEK_API_KEY=sk-你的密钥
 DATABASE_URL=postgresql://douyin:<强密码>@192.168.1.200:5432/douyin
 ```
 
-3. 每台从机 `git clone` 本项目、`pip install -r backend/requirements.txt`，各自修改 `backend/config/default.yaml` 的 `search_keyword` / `intent_keywords` / `templates`，用不同 `account` 标识启动任务（如 `account_a`、`account_b`）。启动时 `init_db()` 会自动幂等建表，之后所有点击、私信、去重、每日上限与历史统计都直接读写中心库，**全局去重即时生效**，无需运行 `sync_report.py`（中心库模式下 `/api/sync/ingest` 已禁用上报）。
+3. 每台从机 `git clone` 本项目、`pip install -r backend/requirements.txt`，各自登录自己的抖音号，用与抖音号一一对应的 `account` 标识启动任务（如 `account_a`、`account_b`）：相同 `account` 跨机共享去重与每日上限，不同 `account` 之间隔离。搜索关键词、意向词与话术是各机本地配置，可在前端「运行配置」修改，或在控制台启动任务时直接填 `search_keyword`（覆盖 `backend/config/default.yaml`），各机互不干扰。启动时 `init_db()` 会自动幂等建表，之后所有点击、私信、去重、每日上限与历史统计都直接读写中心库，**全局去重即时生效**，无需运行 `sync_report.py`（中心库模式下 `/api/sync/ingest` 已禁用上报）。
 
 4. 主电脑可用 `HOST=0.0.0.0 ./start_server.sh start`（Windows：`.\start_server.ps1 -BindHost 0.0.0.0 start`）开放后台，其他电脑访问 `http://192.168.1.200:8088` 查看统一数据。
 
