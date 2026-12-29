@@ -20,16 +20,33 @@ import type { DouyinAccountStatsResponse, DouyinAccountSummary } from '@/api/sta
 import type { DouyinTodayStats, TaskState } from '@/api/types'
 import { useAccountStore } from '@/stores/account'
 import { useConfigStore } from '@/stores/config'
+import { useSystemStore } from '@/stores/system'
 import { useTaskStore } from '@/stores/task'
 
 const router = useRouter()
 const accountStore = useAccountStore()
 const configStore = useConfigStore()
+const systemStore = useSystemStore()
 const taskStore = useTaskStore()
 
 const stats = ref<DouyinTodayStats | null>(null)
 const statsLoading = ref(false)
 const accountSummary = ref<DouyinAccountStatsResponse | null>(null)
+// 从机视图：仅展示本机今日使用过的账号明细与合计
+const slaveRows = computed(() => {
+  const used = new Set(accountStore.usedAccountsToday)
+  return (accountSummary.value?.items ?? []).filter((item) => used.has(item.account))
+})
+const slaveTotal = computed(() =>
+  slaveRows.value.reduce(
+    (acc, row) => ({
+      clicked_count: acc.clicked_count + row.clicked_count,
+      sent_count: acc.sent_count + row.sent_count,
+      duplicate_skipped: acc.duplicate_skipped + row.duplicate_skipped,
+    }),
+    { clicked_count: 0, sent_count: 0, duplicate_skipped: 0 },
+  ),
+)
 const showStartConfirm = ref(false)
 // 默认取后台配置的搜索关键词；用户手动改过则以输入值为准（清空则不检索）
 const keywordOverride = ref<string | null>(null)
@@ -111,9 +128,20 @@ async function loadAccountSummary() {
 async function loadStats() {
   statsLoading.value = true
   try {
-    // 留空当前账号时展示全部账号合计；填写账号时展示该账号在中心库的今日合计
-    stats.value = await getTodayStats(accountStore.account || undefined)
     await loadAccountSummary()
+    if (systemStore.role === 'slave' && !accountStore.account) {
+      // 从机未填账号时只显示本机今日账号合计，不显示全账号数据
+      stats.value = accountSummary.value?.total
+        ? {
+            ...accountSummary.value.total,
+            ...slaveTotal.value,
+            limit_reached: false,
+          }
+        : null
+    } else {
+      // 主机留空账号 = 全部账号合计；填写账号 = 该账号跨所有机器的今日合计
+      stats.value = await getTodayStats(accountStore.account || undefined)
+    }
   } catch (e) {
     ElMessage.error((e as Error)?.message || '加载今日统计失败')
   } finally {
@@ -149,6 +177,7 @@ async function handleStartConfirm() {
     accountStore.requestSelect()
     return
   }
+  accountStore.recordUsedAccount(accountStore.account)
   const ok = await taskStore.startTask({
     dry_run: false,
     max_iterations: configStore.config?.douyin.max_iterations,
@@ -297,8 +326,8 @@ onMounted(() => {
       </el-col>
     </el-row>
 
-    <!-- 今日各账号汇总：主机看哪些账号跑了，从机看今日活跃账号数 -->
-    <el-row :gutter="16" class="dashboard-row">
+    <!-- 主机视图：今日各账号汇总 -->
+    <el-row v-if="systemStore.role === 'host'" :gutter="16" class="dashboard-row">
       <el-col :span="24">
         <el-card shadow="hover">
           <template #header>
@@ -340,6 +369,40 @@ onMounted(() => {
             <el-button link type="primary" @click="accountStore.clearAccount()">
               清除账号筛选，查看全部账号合计
             </el-button>
+          </div>
+        </el-card>
+      </el-col>
+    </el-row>
+
+    <!-- 从机视图：只看本机今天用过的账号与合计 -->
+    <el-row v-else :gutter="16" class="dashboard-row">
+      <el-col :span="24">
+        <el-card shadow="hover">
+          <template #header>
+            <div class="card-header">
+              <span class="card-header__title">
+                本机今日账号
+                <el-tag size="small" type="info" style="margin-left: 8px">
+                  今日登了 {{ accountStore.usedAccountsToday.length }} 个账号
+                </el-tag>
+              </span>
+              <el-button text :icon="Refresh" :loading="statsLoading" @click="loadStats">
+                刷新统计
+              </el-button>
+            </div>
+          </template>
+          <el-table
+            :data="slaveRows"
+            size="small"
+            empty-text="今天尚未启动任务，暂无本机账号记录"
+          >
+            <el-table-column prop="account" label="账号" min-width="160" show-overflow-tooltip />
+            <el-table-column prop="clicked_count" label="点击头像" width="110" />
+            <el-table-column prop="sent_count" label="已发私信" width="110" />
+            <el-table-column prop="duplicate_skipped" label="去重跳过" width="110" />
+          </el-table>
+          <div class="account-summary__footer">
+            本机合计：点击 {{ slaveTotal.clicked_count }} 次 · 已发 {{ slaveTotal.sent_count }} 条
           </div>
         </el-card>
       </el-col>

@@ -73,6 +73,8 @@
 - **[多机/前端] 当前账号改为纯手动输入并记住**：原顶栏账号写死 `account_a`~`account_d` 下拉且不持久化，多机各自登录自己的抖音号时受限、刷新即丢。修复：`MainLayout.vue` 顶栏改为 `el-input`（无下拉，回车/失焦生效，缺账号时自动聚焦全选），`account.ts` 移除预设枚举并将当前账号写入 `localStorage` 自动恢复，清空账号可看全部合计。后端与库表本就接受任意字符串，无需改动。
 - **[多机/统计] 按账号汇总（不记录机器 ID）**：主机要看到底哪些账号打了、各发多少，从机要看自己当天数据及登了几个账号。新增 `GET /api/stats/accounts`（按日期返回 `account_count`、`accounts`、各账号明细与全账号合计），`/api/stats/today` 账号留空返回全部合计；前端控制台新增「今日各账号汇总」表格与活跃账号数标签、顶栏可清账号看总计，私信历史新增账号筛选。无需改库表或 worker。
   涉及：`api/stats.py` `frontend/src/api/stats.ts` `frontend/src/views/Dashboard.vue` `frontend/src/views/History.vue` `frontend/src/stores/account.ts` `frontend/src/layouts/MainLayout.vue` `tests/test_douyin_stats.py`(新增 1 例)
+- **[多机] 主机/从机视图区分（ROLE=host）**：主电脑 `.env.local` 设 `ROLE=host` 后 `/api/health` 返回 `role=host`，顶栏显示「主机汇总」并展示全账号汇总表；从机不设 ROLE 显示「从机视图」，只展示本机今日用过的账号明细与「今日登了几个账号」（按日期记在浏览器 localStorage，任务启动时记录），不显示其他机器的全账号数据。无需 `machine_id`、不改库表。
+  涉及：`api/router.py` `frontend/src/stores/system.ts`(新增) `frontend/src/stores/account.ts` `frontend/src/layouts/MainLayout.vue` `frontend/src/views/Dashboard.vue` `frontend/src/views/Monitor.vue` `.env.example` `README.md` `docs/新机迁移清单.md` `tests/test_douyin_stats.py`(新增 1 例)
   涉及：`frontend/src/layouts/MainLayout.vue` `frontend/src/stores/account.ts` `README.md` `docs/新机迁移清单.md`
 
 ## v3.3.26 (2026-08-27)

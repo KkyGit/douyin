@@ -3,10 +3,12 @@
 所有子路由通过此模块聚合后由 main.py 挂载到 /api 前缀。
 """
 import ctypes
+import os
 
 from fastapi import APIRouter
 
 from app.core.platform import IS_WINDOWS
+from app.utils.paths import get_app_root
 
 from app.api.calibration import router as calibration_router
 from app.api.config import config_router
@@ -24,11 +26,29 @@ _APP_WINDOW_TITLE = "抖音评论私信自动化"
 api_router = APIRouter()
 
 
+def get_machine_role() -> str:
+    """机器角色：主电脑 .env.local 设 ROLE=host，其余默认 slave（仅控制展示，不写库）"""
+    role = os.environ.get("ROLE", "").strip().lower()
+    if not role:
+        env_file = get_app_root() / ".env.local"
+        if env_file.exists():
+            for line in env_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.strip().startswith("ROLE="):
+                    role = line.split("=", 1)[1].strip().strip('"').strip("'").lower()
+                    break
+    return "host" if role in ("host", "main", "master") else "slave"
+
+
 @api_router.get("/health", tags=["system"])
 async def health() -> dict:
-    """健康检查"""
+    """健康检查（role 用于前端区分主机全账号汇总 / 从机本机账号视图）"""
     from app.main import app
-    return {"status": "ok", "service": "douyin_comment_dm", "version": app.version}
+    return {
+        "status": "ok",
+        "service": "douyin_comment_dm",
+        "version": app.version,
+        "role": get_machine_role(),
+    }
 
 
 @api_router.post("/window/focus", tags=["system"])

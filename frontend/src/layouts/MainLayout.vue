@@ -11,18 +11,18 @@ import {
 } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 import { User } from '@element-plus/icons-vue'
-import { api } from '@/api/index'
 import { useAccountStore } from '@/stores/account'
+import { useSystemStore } from '@/stores/system'
 import { useTaskStore } from '@/stores/task'
 import TerminalProgress from '@/components/TerminalProgress.vue'
 
 const route = useRoute()
 const router = useRouter()
 const accountStore = useAccountStore()
+const systemStore = useSystemStore()
 const taskStore = useTaskStore()
 
 const activeMenu = computed(() => route.path)
-const appVersion = ref('')
 const accountInputRef = ref<{ focus?: () => void; select?: () => void } | null>(null)
 const accountInput = ref(accountStore.account)
 
@@ -41,13 +41,8 @@ watch(
   },
 )
 
-onMounted(async () => {
-  try {
-    const data = await api.get<{ version: string }>('/health')
-    appVersion.value = data.version
-  } catch {
-    appVersion.value = ''
-  }
+onMounted(() => {
+  systemStore.loadSystemInfo()
 })
 
 const pageTitles = computed<Record<string, string>>(() => ({
@@ -90,7 +85,7 @@ function commitAccount() {
     <el-aside width="220px" class="main-aside">
       <div class="logo">
         <span class="logo-text">抖音评论私信</span>
-        <span class="logo-sub" v-if="appVersion">v{{ appVersion }}</span>
+        <span class="logo-sub" v-if="systemStore.version">v{{ systemStore.version }}</span>
       </div>
       <el-menu
         :default-active="activeMenu"
@@ -136,7 +131,12 @@ function commitAccount() {
     </el-aside>
     <el-container>
       <el-header class="main-header">
-        <span class="page-title">{{ pageTitle }}</span>
+        <div class="header-left">
+          <span class="page-title">{{ pageTitle }}</span>
+          <el-tag size="small" :type="systemStore.role === 'host' ? 'success' : 'info'">
+            {{ systemStore.role === 'host' ? '主机汇总' : '从机视图' }}
+          </el-tag>
+        </div>
         <div class="header-account">
           <span class="header-account__label">当前账号</span>
           <el-input
@@ -207,6 +207,11 @@ function commitAccount() {
   justify-content: space-between;
   height: 56px;
   padding: 0 24px;
+}
+.header-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
 }
 .page-title {
   font-size: 16px;

@@ -89,7 +89,7 @@ const actionItems = computed(() => [
 
 async function handleStart() {
   if (!accountStore.account) {
-    ElMessage.warning('请先在右上角选择当前账号后再启动')
+    ElMessage.warning('请先在右上角填写当前账号后再启动')
     accountStore.requestSelect()
     return
   }
@@ -104,10 +104,11 @@ async function handleStart() {
 
 async function doStart() {
   if (!accountStore.account) {
-    ElMessage.warning('请先在右上角选择当前账号后再启动')
+    ElMessage.warning('请先在右上角填写当前账号后再启动')
     accountStore.requestSelect()
     return
   }
+  accountStore.recordUsedAccount(accountStore.account)
   const ok = await task.startTask({
     dry_run: dryRun.value,
     max_iterations: maxIterations.value,

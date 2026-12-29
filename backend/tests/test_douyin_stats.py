@@ -295,3 +295,14 @@ def test_account_stats_breakdown(temp_db):
     assert by_account["account_a"]["sent_count"] == 1
     assert by_account["account_b"]["sent_count"] == 1
     assert by_account["account_b"]["clicked_count"] == 2
+
+def test_machine_role_from_env(monkeypatch):
+    """ROLE=host 标记主机，未设置默认从机；仅影响前端视图"""
+    from app.api import router as api_router
+    monkeypatch.setattr(api_router, "get_app_root", lambda: Path(tempfile.mkdtemp(prefix="dy_role_")))
+    monkeypatch.delenv("ROLE", raising=False)
+    assert api_router.get_machine_role() == "slave"
+    assert asyncio.run(api_router.health())["role"] == "slave"
+    monkeypatch.setenv("ROLE", "host")
+    assert api_router.get_machine_role() == "host"
+    assert asyncio.run(api_router.health())["role"] == "host"
