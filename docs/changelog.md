@@ -84,6 +84,11 @@
   涉及：`frontend/src/layouts/MainLayout.vue` `frontend/src/stores/account.ts` `README.md` `docs/新机迁移清单.md`
 - **[排障] 新增只移动鼠标的落点探针**：针对「主机可点击、从机完全不动」，新增 `POST /api/calibration/click-probe`，将归一化截图中心换算成屏幕坐标，调用系统光标移动后回读实际位置，返回 `target_screen/cursor_after/delta/mouse_move_ok/coordinate_scale`，全程不发送点击事件。以 ≤3px 偏差区分坐标/输入注入故障与后续点击事件故障；主机实测偏差 `[0,1]` 通过，从机结果可直接发回主机分析。
   涉及：`api/calibration.py` `docs/新机迁移清单.md` `tests/test_screen_adaptation.py`(新增 2 例，全量 106 passed)
+- **[适配] macOS 外接屏窗口阴影导致点击偏移**：外接屏实测 `screencapture -l` 返回 `1472x865`（含阴影），窗口矩形为 `2720x1506`，两者宽高比不同；旧逻辑把含阴影整图映射到窗口矩形，评论按钮等落点偏移。修复：两条 macOS 窗口截图命令统一加 `-o` 去除阴影；实测去阴影截图 `1360x753`，宽高比与窗口矩形完全一致，归一化后 `3024x1674`、坐标系数 `1.111659`。
+  教训：截图坐标映射前必须保证截图内容边界与窗口矩形一致，不能靠平均 X/Y 缩放吸收阴影边距
+  涉及：`core/platform.py`(_grab_window_cli/grab_window_direct) `tests/test_screen_adaptation.py`(新增 1 例)
+- **[视频] 新版「听抖音」导致评论图标误选收藏**：旧检测假定 5 个图标时第 3 个必为评论；新版候选变为 [爱心,评论,收藏,分享,听抖音]，实测误返回收藏 `(2934,1027)`。修复：优先按评论气泡轮廓内 3 个圆点孔洞识别，与相邻图标互斥，旧版简化图标才按顺序兜底；真实外接屏截图命中评论 `(2933,861)`。
+  涉及：`core/douyin_worker.py`(_detect_feed_comment_icon_arr) `tests/test_douyin_worker.py`(更新 1 例，全量 107 passed)
 
 ## v3.3.26 (2026-08-27)
 

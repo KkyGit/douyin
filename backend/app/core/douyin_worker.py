@@ -1584,8 +1584,8 @@ class DouyinWorker:
     def _detect_feed_comment_icon_arr(self, arr: np.ndarray) -> Optional[tuple[int, int]]:
         """确定性检测视频页右侧竖排白色图标中的评论气泡（爱心与收藏之间）。
 
-        推荐页和搜索详情页的图标高度不同，不再写死 60% 比例，而是按竖排图标顺序定位：
-        5 个图标为 [AI, 爱心, 评论, 收藏, 分享]；若头像无红点被一并识别则为 6 个。
+        优先识别评论气泡轮廓内的 3 个圆点孔洞，与爱心/收藏/分享/听抖音互斥；
+        旧版简化图标没有孔洞时，才按竖排顺序兜底，避免新增「听抖音」后错点收藏。
         """
         h, w = arr.shape[:2]
         roi = (int(w * 0.95), int(h * 0.35), int(w * 0.99), int(h * 0.85))
@@ -1602,6 +1602,23 @@ class DouyinWorker:
             if merged and abs(c[6] - merged[-1][6]) < int(h * 0.03):
                 continue
             merged.append(c)
+
+        from scipy import ndimage
+        for c in merged:
+            x0, y0, x1, y1 = c[1:5]
+            sub = arr[y0:y1 + 1, x0:x1 + 1].astype(np.int16)
+            mask = (sub.min(axis=2) >= 190) & ((sub.max(axis=2) - sub.min(axis=2)) <= 22)
+            labels, num = ndimage.label(~mask)
+            border = set(np.unique(np.r_[
+                labels[0, :], labels[-1, :], labels[:, 0], labels[:, -1],
+            ]))
+            holes = [
+                int((labels == lb).sum()) for lb in range(1, num + 1)
+                if lb not in border and int((labels == lb).sum()) >= 2
+            ]
+            if 2 <= len(holes) <= 4:
+                return c[5], c[6]
+
         if len(merged) == 5:
             icon = merged[2]
         elif len(merged) == 6:

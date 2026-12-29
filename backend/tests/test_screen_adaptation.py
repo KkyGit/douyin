@@ -235,3 +235,27 @@ def test_click_probe_reports_cursor_injection_failure(monkeypatch, tmp_path: Pat
     assert data["mouse_move_ok"] is False
     assert data["delta"] == [60, 17]
     assert "权限" in data["hints"][0]
+
+
+def test_mac_window_capture_omits_shadow_for_coordinate_alignment(monkeypatch, tmp_path: Path):
+    """macOS 窗口抓图必须去掉阴影，否则含阴影截图与窗口矩形比例不同导致点击偏移。"""
+    from app.core import platform as plat
+
+    commands = []
+
+    def fake_run(cmd, **kwargs):
+        commands.append(cmd)
+        return None
+
+    monkeypatch.setattr(plat.subprocess, "run", fake_run)
+    monkeypatch.setattr(Image, "open", lambda _: Image.new("RGB", (1360, 753), (20, 20, 20)))
+
+    backend = object.__new__(plat._MacBackend)
+    direct = backend.grab_window_direct(123, str(tmp_path / "window.png"))
+    cli = backend._grab_window_cli(123)
+
+    assert direct is not None
+    assert cli is not None
+    assert len(commands) == 2
+    for cmd in commands:
+        assert cmd[:4] == ["screencapture", "-o", "-l", "123"]

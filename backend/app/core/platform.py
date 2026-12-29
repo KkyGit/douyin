@@ -611,7 +611,7 @@ class _MacBackend:
             for attempt in range(2):
                 try:
                     subprocess.run(
-                        ["screencapture", "-l", str(wid), "-x", str(tmp)],
+                        ["screencapture", "-o", "-l", str(wid), "-x", str(tmp)],
                         check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20,
                     )
                     return Image.open(tmp).convert("RGB")
@@ -706,7 +706,7 @@ class _MacBackend:
             for attempt in range(2):
                 try:
                     subprocess.run(
-                        ["screencapture", "-l", str(wid), "-x", str(path)],
+                        ["screencapture", "-o", "-l", str(wid), "-x", str(path)],
                         check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20,
                     )
                     img = Image.open(path)
