@@ -2611,6 +2611,14 @@ class DouyinWorker:
             return S_PROFILE
         if self._is_profile_back_pos(self._detect_profile_back_arr(arr), w, h):
             return S_PROFILE
+        # 评论 tab 红线/暗面板未命中时，若成列头像 + 展开链接/底部输入条同时存在，
+        # 直接判定 comments，避免无谓回退远端 VLM 造成从机长时间不动。
+        crop = arr[:, int(w * float(self.crop["comment_panel"][0])):]
+        avatars = self._detect_comment_avatars_arr(crop)
+        if len(avatars) >= 2:
+            links = self._detect_comment_expand_links_arr(crop, avatars)
+            if links or input_pt is not None:
+                return S_COMMENTS
         return None
 
     def _looks_like_comments_panel(self, shot: str) -> bool:

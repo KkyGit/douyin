@@ -77,6 +77,8 @@
   涉及：`api/router.py` `frontend/src/stores/system.ts`(新增) `frontend/src/stores/account.ts` `frontend/src/layouts/MainLayout.vue` `frontend/src/views/Dashboard.vue` `frontend/src/views/Monitor.vue` `.env.example` `README.md` `docs/新机迁移清单.md` `tests/test_douyin_stats.py`(新增 1 例)
 - **[自检/窗口] 从机窗口最小化被误报成「回退 VLM」**：从机自检返回窗口矩形 `[0,-44,1920,0]`（高 44px）、归一化截图 `3024x69`、所有像素检测全灭，实际是抖音窗口最小化只截到标题栏窄条。修复：Win32 `is_frontmost` 用 `IsIconic` 排除最小化窗口，使 `bring_to_front` 执行 `SW_RESTORE/SW_MAXIMIZE`；自检先尝试前置窗口并输出 `window_health` 与「窗口高度异常/可能最小化」明确提示；截图高度 <200px 时写 WARNING 日志。
   涉及：`core/platform.py` `api/calibration.py` `core/browser.py` `tests/test_screen_adaptation.py`(新增 1 例、改 1 例)
+- **[状态] 评论区像素兜底直判，减少回退 VLM**：主机自检在评论区已检出 3 头像/3 展开链接/输入条，但 `pixel_state` 仍为「未命中(需 VLM)」，从机网络不稳时表现为卡住不动。修复：`_classify_pixel_state_arr` 在排除 dm/profile/dm_inbox 后，若右侧评论面板检出 ≥2 个成列头像且有展开链接或输入条，直接判 `comments`，不再调用远端 VLM。
+  涉及：`core/douyin_worker.py`(_classify_pixel_state_arr)
   涉及：`frontend/src/layouts/MainLayout.vue` `frontend/src/stores/account.ts` `README.md` `docs/新机迁移清单.md`
 
 ## v3.3.26 (2026-08-27)
