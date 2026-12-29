@@ -11,10 +11,12 @@
 - get_connection() 获取连接（调用方负责 with 关闭）
 - 通用 CRUD 辅助 + 抖音业务便捷函数
 """
+import os
+import re
 import sqlite3
 from contextlib import contextmanager
-from datetime import datetime
-from typing import Iterator, Optional
+from datetime import datetime, timedelta
+from typing import Any, Iterator, Optional
 
 from app.utils.paths import get_db_path
 from app.utils.logger import get_logger
@@ -133,6 +135,179 @@ _DOUYIN_MESSAGE_MIGRATION_COLUMNS = {
 }
 
 
+# ----------------- 中心数据库支持（PostgreSQL / MySQL） -----------------
+# 默认仍使用本机 SQLite；设置 DATABASE_URL 后所有读写走中心库，
+# 多台机器共用同一份去重/每日上限/历史数据（关键词仍由各机本地配置）。
+
+_engine = None
+_engine_url = ""
+
+
+def get_database_url() -> str:
+    return os.environ.get("DATABASE_URL", "").strip()
+
+
+def use_remote_db() -> bool:
+    """是否通过 DATABASE_URL 使用独立数据库（Docker PostgreSQL/MySQL 等）"""
+    return bool(get_database_url())
+
+
+def _get_engine():
+    """按 DATABASE_URL 创建并缓存 SQLAlchemy 引擎"""
+    global _engine, _engine_url
+    url = get_database_url()
+    if not url:
+        return None
+    from sqlalchemy import create_engine
+
+    # requirements 装的是 psycopg 3 / pymysql，给未指定驱动的 URL 补上驱动前缀
+    if url.startswith("postgresql://"):
+        url = "postgresql+psycopg://" + url[len("postgresql://"):]
+    elif url.startswith("postgres://"):
+        url = "postgresql+psycopg://" + url[len("postgres://"):]
+    elif url.startswith("mysql://"):
+        url = "mysql+pymysql://" + url[len("mysql://"):]
+
+    if _engine is None or _engine_url != url:
+        try:
+            _engine = create_engine(url, pool_pre_ping=True, future=True)
+            _engine_url = url
+        except ImportError as e:
+            raise RuntimeError(
+                "使用 DATABASE_URL 需要安装 sqlalchemy 与对应驱动："
+                "PostgreSQL 装 psycopg[binary]，MySQL 装 pymysql"
+            ) from e
+    return _engine
+
+
+# SQLite 专有日期表达式 → 通用参数化范围查询（PostgreSQL / MySQL 同样可用）
+_SQLITE_DATE_EXPR = re.compile(
+    r"date\(([A-Za-z_][\w.]*)\)\s*=\s*\?"
+    r"|datetime\(\s*'now'\s*,\s*'localtime'\s*,\s*\?\s*\)",
+    re.IGNORECASE,
+)
+
+
+def _expand_sqlite_datetime(sql: str, params: tuple | list = ()) -> tuple[str, list]:
+    """改写 SQLite 的 date() 与 datetime('now','localtime',offset)，在 Python 侧算好边界"""
+    values = list(params or ())
+    pos = 0
+    replacements: dict[int, list] = {}
+    chunks: list[str] = []
+    for match in _SQLITE_DATE_EXPR.finditer(sql):
+        # 按 ? 在 SQL 中的实际位置取参数（日期表达式前可能还有其他占位符）
+        idx = sql.count("?", 0, match.start())
+        if idx >= len(values):
+            raise ValueError("SQL 日期函数缺少对应参数")
+        chunks.append(sql[pos:match.start()])
+        raw = str(values[idx])
+        if match.group(1):
+            col = match.group(1)
+            day = datetime.strptime(raw[:10], "%Y-%m-%d").date()
+            chunks.append(f"({col} >= ? AND {col} < ?)")
+            replacements[idx] = [
+                day.strftime("%Y-%m-%d 00:00:00"),
+                (day + timedelta(days=1)).strftime("%Y-%m-%d 00:00:00"),
+            ]
+        else:
+            try:
+                days = int(raw.split()[0]) if "day" in raw else 0
+            except (ValueError, IndexError):
+                days = 0
+            cutoff = (datetime.now() + timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
+            chunks.append("?")
+            replacements[idx] = [cutoff]
+        pos = match.end()
+    chunks.append(sql[pos:])
+    expanded: list = []
+    for i, value in enumerate(values):
+        expanded.extend(replacements.get(i, [value]))
+    return "".join(chunks), expanded
+
+
+def _to_sqlalchemy_sql(sql: str, params: tuple | list = ()):
+    """把 SQLite 的 ? 占位符与日期函数转成 SQLAlchemy text() 的命名参数"""
+    from sqlalchemy import text
+
+    sql, values = _expand_sqlite_datetime(sql, params)
+    parts = sql.split("?")
+    if len(parts) - 1 != len(values):
+        raise ValueError(f"SQL 占位符数量与参数不匹配: {len(parts) - 1} vs {len(values)}")
+    out = parts[0]
+    for i, part in enumerate(parts[1:]):
+        out += f":p{i}" + part
+    return text(out), {f"p{i}": v for i, v in enumerate(values)}
+
+
+def _init_remote_db() -> None:
+    """用 SQLAlchemy Metadata 在中心库幂等建表（兼容 PostgreSQL / MySQL）"""
+    from sqlalchemy import (
+        Column, DateTime, Index, Integer, MetaData, String, Table, Text, text,
+    )
+
+    engine = _get_engine()
+    md = MetaData()
+    Table(
+        "config_history", md,
+        Column("id", Integer, primary_key=True, autoincrement=True),
+        Column("config_json", Text),
+        Column("changed_at", DateTime, server_default=text("CURRENT_TIMESTAMP")),
+        Column("changed_by", String(64), server_default=text("'web'")),
+    )
+    Table(
+        "douyin_click_events", md,
+        Column("id", Integer, primary_key=True, autoincrement=True),
+        Column("sync_key", String(128), index=True, unique=True),
+        Column("account", String(64), server_default=text("''")),
+        Column("username", String(255), nullable=False),
+        Column("normalized_username", String(255)),
+        Column("avatar_x", Integer), Column("avatar_y", Integer),
+        Column("comment_text", Text),
+        Column("source", String(64), server_default=text("'comments'")),
+        Column("status", String(32), server_default=text("'clicked'")),
+        Column("skip_reason", Text),
+        Column("click_time", DateTime, server_default=text("CURRENT_TIMESTAMP")),
+        Column("video_index", Integer, server_default=text("1")),
+        Column("intent_keyword", String(128)), Column("template_name", String(128)),
+        Index("idx_dc_normalized_username", "normalized_username"),
+        Index("idx_dc_click_time", "click_time"),
+        Index("idx_dc_status", "status"),
+        Index("idx_dc_video_index", "video_index"),
+        Index("idx_dc_account", "account"),
+    )
+    Table(
+        "douyin_messages", md,
+        Column("id", Integer, primary_key=True, autoincrement=True),
+        Column("sync_key", String(128), index=True, unique=True),
+        Column("click_event_id", Integer),
+        Column("account", String(64), server_default=text("''")),
+        Column("username", String(255), nullable=False),
+        Column("normalized_username", String(255)),
+        Column("panel_username", String(255)),
+        Column("message", Text),
+        Column("status", String(32), server_default=text("'sent'")),
+        Column("skip_reason", Text),
+        Column("source", String(64)),
+        Column("send_time", DateTime, server_default=text("CURRENT_TIMESTAMP")),
+        Column("video_index", Integer, server_default=text("1")),
+        Column("intent_keyword", String(128)), Column("template_name", String(128)),
+        # 用 0/1 整数与 SQLite BOOLEAN 保持一致（统计 SQL 用 replied = 1 比较）
+        Column("replied", Integer, server_default=text("0")),
+        Column("converted", Integer, server_default=text("0")),
+        Column("conversion_note", Text),
+        Column("updated_at", DateTime),
+        Index("idx_dm_normalized_username", "normalized_username"),
+        Index("idx_dm_send_time", "send_time"),
+        Index("idx_dm_status", "status"),
+        Index("idx_dm_click_event_id", "click_event_id"),
+        Index("idx_dm_video_index", "video_index"),
+        Index("idx_dm_replied", "replied"),
+        Index("idx_dm_account", "account"),
+    )
+    md.create_all(engine)
+    logger.info("中心数据库已初始化: %s", get_database_url().split("@")[-1])
+
+
 def get_connection() -> sqlite3.Connection:
     """获取 SQLite 连接，启用外键与 WAL"""
     conn = sqlite3.connect(str(get_db_path()), timeout=10)
@@ -177,7 +352,10 @@ def _migrate_schema(cur: sqlite3.Cursor) -> None:
 
 
 def init_db() -> None:
-    """初始化数据库（幂等）"""
+    """初始化数据库（幂等）：DATABASE_URL 指向中心库时建中心表，否则本机 SQLite"""
+    if use_remote_db():
+        _init_remote_db()
+        return
     db_path = get_db_path()
     db_path.parent.mkdir(parents=True, exist_ok=True)
     with get_cursor() as cur:
@@ -192,6 +370,11 @@ def init_db() -> None:
 
 
 def query_all(sql: str, params: tuple = ()) -> list[dict]:
+    if use_remote_db():
+        stmt, values = _to_sqlalchemy_sql(sql, params)
+        with _get_engine().connect() as conn:
+            rows = conn.execute(stmt, values).mappings().all()
+        return [dict(r) for r in rows]
     with get_cursor() as cur:
         cur.execute(sql, params)
         rows = cur.fetchall()
@@ -199,6 +382,11 @@ def query_all(sql: str, params: tuple = ()) -> list[dict]:
 
 
 def query_one(sql: str, params: tuple = ()) -> Optional[dict]:
+    if use_remote_db():
+        stmt, values = _to_sqlalchemy_sql(sql, params)
+        with _get_engine().connect() as conn:
+            row = conn.execute(stmt, values).mappings().first()
+        return dict(row) if row else None
     with get_cursor() as cur:
         cur.execute(sql, params)
         row = cur.fetchone()
@@ -206,7 +394,21 @@ def query_one(sql: str, params: tuple = ()) -> Optional[dict]:
 
 
 def execute(sql: str, params: tuple = ()) -> int:
-    """执行单条语句，返回 lastrowid"""
+    """执行单条语句，返回自增 id"""
+    if use_remote_db():
+        engine = _get_engine()
+        is_insert = sql.lstrip().upper().startswith("INSERT")
+        if is_insert and engine.dialect.name == "postgresql" and "RETURNING" not in sql.upper():
+            sql = sql.rstrip().rstrip(";") + " RETURNING id"
+        stmt, values = _to_sqlalchemy_sql(sql, params)
+        with engine.begin() as conn:
+            result = conn.execute(stmt, values)
+            if is_insert and engine.dialect.name == "postgresql":
+                return int(result.scalar() or 0)
+            try:
+                return int(result.lastrowid or 0)
+            except (AttributeError, NotImplementedError):
+                return 0
     with get_cursor() as cur:
         cur.execute(sql, params)
         return cur.lastrowid
@@ -377,6 +579,14 @@ def set_douyin_conversion(
         sets.append("conversion_note = ?")
         params.append(note)
     params.append(click_event_id)
+    if use_remote_db():
+        stmt, values = _to_sqlalchemy_sql(
+            f"UPDATE douyin_messages SET {', '.join(sets)} WHERE click_event_id = ?",
+            tuple(params),
+        )
+        with _get_engine().begin() as conn:
+            result = conn.execute(stmt, values)
+            return result.rowcount > 0
     with get_cursor() as cur:
         cur.execute(
             f"UPDATE douyin_messages SET {', '.join(sets)} WHERE click_event_id = ?",
@@ -453,11 +663,11 @@ def get_douyin_today_count(account: Optional[str] = None) -> int:
     sql = """
         SELECT COUNT(*) AS n FROM douyin_messages
         WHERE status = 'sent'
-          AND date(send_time) = date('now', 'localtime')
+          AND date(send_time) = ?
     """
-    params: tuple = ()
+    params: list = [datetime.now().strftime("%Y-%m-%d")]
     if account:
         sql += " AND account = ?"
-        params = (account,)
-    row = query_one(sql, params)
+        params.append(account)
+    row = query_one(sql, tuple(params))
     return int(row["n"]) if row else 0

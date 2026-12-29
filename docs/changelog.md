@@ -65,6 +65,9 @@
   涉及：`api/sync.py`(新增) `api/router.py` `models/database.py` `sync_report.py`(新增) `README.md` `.gitignore` `tests/test_sync_api.py`(新增 2 例)
 - **[适配] 新机屏幕尺度自适应与一键自检**：原绝对像素阈值按 3024 宽标定，1920×1080 等新机漏检/误检。修复：`browser.py` 截图后等比归一化到 3024 宽再做像素检测，并以归一化尺寸 ÷ 窗口矩形校准点击坐标缩放；新增 `POST /api/calibration/check` 与「实时日志 → 屏幕自检」按钮，输出窗口矩形、归一化尺寸、换算系数及头像/展开链接/评论图标/发送失败感叹号命中数与建议；迁移清单补分辨率/缩放查看命令。
   涉及：`browser.py`(take_douyin_screenshot) `api/calibration.py`(新增) `api/router.py` `frontend/src/views/Logs.vue` `docs/新机迁移清单.md` `tests/test_screen_adaptation.py`(新增 2 例)
+- **[多机/数据库] Docker PostgreSQL 中心库直连（替代本机数据库与定时汇总）**：主电脑用 `docker-compose.yml` 起 `postgres:16`（容器 `douyin_center_db`，卷 `douyin_pgdata`，端口 5432），各机 `.env.local` 配同一条 `DATABASE_URL` 直连主库，关键词/话术仍各机本地独立。修复：`models/database.py` 增加 SQLAlchemy 引擎与幂等建表，`?` 占位符转 `:p0/:p1`、SQLite `date()`/`datetime('now','localtime',?)` 改写为通用参数范围查询、PostgreSQL INSERT 用 `RETURNING id` 拿自增 id、replied/converted 用 0/1 整数避免 boolean=integer 报错；中心库模式下 `/api/sync/ingest` 禁用上报；启动脚本 `start_server.sh`/`start_server.ps1` 读取 `DATABASE_URL`；补 `.env.example` 并重写 README 与迁移清单。
+  教训：跨 SQLite/PostgreSQL 不能只换占位符，日期函数、布尔比较、自增 id 返回三处最易在 PostgreSQL 报错；中心库直连后全局去重即时生效，不再需要 `sync_report.py`
+  涉及：`docker-compose.yml`(新增) `.env.example`(新增) `models/database.py` `api/sync.py` `start_server.sh` `start_server.ps1` `requirements.txt` `README.md` `docs/新机迁移清单.md` `tests/test_center_db.py`(新增 4 例)
 
 ## v3.3.26 (2026-08-27)
 

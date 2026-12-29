@@ -10,7 +10,7 @@ from typing import Any
 from fastapi import APIRouter, Header, HTTPException
 from pydantic import BaseModel, Field
 
-from app.models.database import get_cursor
+from app.models.database import get_cursor, use_remote_db
 from app.utils.logger import get_logger
 
 router = APIRouter(prefix="/sync", tags=["sync"])
@@ -73,7 +73,9 @@ def sync_ingest(
     payload: SyncPayload,
     x_sync_token: str | None = Header(default=None, alias="X-Sync-Token"),
 ) -> dict:
-    """接收从机增量数据并幂等合并到主库"""
+    """接收从机增量数据并幂等合并到主库（仅本地 SQLite 汇总模式使用）"""
+    if use_remote_db():
+        return {"success": False, "error": "中心库模式下各机直接写入主库，无需本地汇总上报"}
     _check_token(x_sync_token)
     machine_id = payload.machine_id.strip()
     if not machine_id:

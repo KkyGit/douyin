@@ -8,6 +8,9 @@ pydantic>=2.9.0,<3.0.0
 
 # 配置与数据
 pyyaml==6.0.2
+SQLAlchemy>=2.0,<3.0        # DATABASE_URL 中心库（PostgreSQL/MySQL）支持
+psycopg[binary]>=3.1        # PostgreSQL 驱动
+pymysql>=1.1                # MySQL 驱动
 
 # HTTP 客户端（VLM 远程 API 调用）
 requests==2.32.3

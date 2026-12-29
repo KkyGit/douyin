@@ -1,0 +1,27 @@
+# 主电脑中心数据库（PostgreSQL 16，容器化部署）
+# 启动：DB_PASSWORD=<强密码> docker compose up -d
+# 或把 DB_PASSWORD 写入 .env.local 后：docker compose --env-file .env.local up -d
+# 各机通过 DATABASE_URL 直连：postgresql://douyin:<密码>@<主电脑IP>:5432/douyin
+# 数据保存在 Docker 卷 douyin_pgdata，不落在本机项目目录。
+services:
+  postgres:
+    image: postgres:16
+    container_name: douyin_center_db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: douyin
+      POSTGRES_USER: douyin
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?请在启动前设置 DB_PASSWORD 环境变量}
+      TZ: Asia/Shanghai
+    ports:
+      - "5432:5432"
+    volumes:
+      - douyin_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U douyin -d douyin"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  douyin_pgdata:

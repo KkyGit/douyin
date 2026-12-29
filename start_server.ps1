@@ -2,11 +2,12 @@
 Windows 后端服务启停脚本（对应 macOS 的 start_server.sh）
 用法：
   .\start_server.ps1 start                      # 从机默认仅本机 127.0.0.1:8088
-  .\start_server.ps1 -BindHost 0.0.0.0 start    # 主电脑开放局域网供从机汇总
+  .\start_server.ps1 -BindHost 0.0.0.0 start    # 主电脑开放局域网访问后台
   .\start_server.ps1 status
   .\start_server.ps1 stop
 
-密钥从项目根目录 .env.local 或环境变量读取，不写入源码。
+密钥与中心库地址从项目根目录 .env.local 或环境变量读取，不写入源码。
+配置 DATABASE_URL 后各机直连主电脑 Docker 中心库，共用去重/上限/历史数据。
 #>
 param(
     [ValidateSet('start', 'stop', 'status')]
@@ -20,23 +21,32 @@ $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Backend = Join-Path $Root 'backend'
 $EnvFile = Join-Path $Root '.env.local'
 
-function Load-Key {
-    if (-not $env:DEEPSEEK_API_KEY -and (Test-Path $EnvFile)) {
-        $line = Get-Content $EnvFile -Encoding UTF8 |
-            Where-Object { $_ -match '^\s*DEEPSEEK_API_KEY=' } | Select-Object -First 1
-        if ($line) {
-            $env:DEEPSEEK_API_KEY = ($line -replace '^\s*DEEPSEEK_API_KEY=', '').Trim().Trim('"', "'")
-        }
+function Read-EnvValue([string]$Key) {
+    if (-not (Test-Path $EnvFile)) { return $null }
+    $line = Get-Content $EnvFile -Encoding UTF8 |
+        Where-Object { $_ -match "^\s*$Key=" } | Select-Object -First 1
+    if (-not $line) { return $null }
+    return ($line -replace "^\s*$Key=", '').Trim().Trim('"', "'")
+}
+
+function Load-Config {
+    if (-not $env:DEEPSEEK_API_KEY) {
+        $env:DEEPSEEK_API_KEY = Read-EnvValue 'DEEPSEEK_API_KEY'
     }
     if (-not $env:DEEPSEEK_API_KEY) {
         Write-Host '未找到 DEEPSEEK_API_KEY：请设置环境变量或在项目根目录创建 .env.local' -ForegroundColor Yellow
     }
-    if (-not $env:SYNC_TOKEN -and (Test-Path $EnvFile)) {
-        $line = Get-Content $EnvFile -Encoding UTF8 |
-            Where-Object { $_ -match '^\s*SYNC_TOKEN=' } | Select-Object -First 1
-        if ($line) {
-            $env:SYNC_TOKEN = ($line -replace '^\s*SYNC_TOKEN=', '').Trim().Trim('"', "'")
-        }
+    if (-not $env:DATABASE_URL) {
+        $env:DATABASE_URL = Read-EnvValue 'DATABASE_URL'
+    }
+    if ($env:DATABASE_URL) {
+        $safeHost = ($env:DATABASE_URL -split '@', 2)[-1]
+        Write-Host "中心数据库: $safeHost" -ForegroundColor Cyan
+    } else {
+        Write-Host '数据库: 本机 SQLite' -ForegroundColor Cyan
+    }
+    if (-not $env:SYNC_TOKEN) {
+        $env:SYNC_TOKEN = Read-EnvValue 'SYNC_TOKEN'
     }
 }
 
@@ -52,7 +62,7 @@ switch ($Action) {
             Write-Host '如需重启，请先执行: .\start_server.ps1 stop'
             exit 1
         }
-        Load-Key
+        Load-Config
         Write-Host "启动后端服务（http://$BindHost:$Port）..." -ForegroundColor Green
         Push-Location $Backend
         try {

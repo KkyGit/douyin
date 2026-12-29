@@ -1,6 +1,6 @@
 # Douyin Comment DM — 抖音评论私信自动化
 
-基于 **VLM 视觉识别 + 像素状态分类 + 坐标自动化** 的抖音电脑版评论私信工具：在视频流打开评论区，识别评论用户头像与昵称，逐个进入主页并发送私信，同时把每次点击与发送结果落到本地 SQLite，便于统计和复盘。
+基于 **VLM 视觉识别 + 像素状态分类 + 坐标自动化** 的抖音电脑版评论私信工具：在视频流打开评论区，识别评论用户头像与昵称，逐个进入主页并发送私信，同时把每次点击与发送结果落到中心数据库（Docker PostgreSQL，单机默认本机 SQLite），便于多机共用统计和复盘。
 
 当前版本：**v3.3.27**（见 `backend/config/default.yaml`）
 
@@ -21,7 +21,7 @@
 
 ## 技术栈
 
-- **后端**：Python 3.10+ / FastAPI / uvicorn / PyAutoGUI / Pillow / NumPy / SciPy / SQLite
+- **后端**：Python 3.10+ / FastAPI / uvicorn / PyAutoGUI / Pillow / NumPy / SciPy / SQLAlchemy / SQLite / PostgreSQL
 - **前端**：Vue 3 / TypeScript / Element Plus / Pinia / Vue Router / Chart.js / Vite
 - **识别**：VLM（Ollama 本地或远程 API）负责昵称/按钮识别，像素分类负责快速状态判断
 - **平台**：macOS / Windows 窗口枚举、前置与截图
@@ -51,7 +51,7 @@ npm run dev
 ./start_server.sh stop
 ```
 
-`start_server.sh` 会依次从环境变量 `DEEPSEEK_API_KEY`、项目根目录 `.env.local`、交互式输入读取密钥，不会把密钥写入源码。
+`start_server.sh` 会依次从环境变量、项目根目录 `.env.local`、交互式输入读取 `DEEPSEEK_API_KEY` 与 `DATABASE_URL`，不会把密钥写入源码（模板见 `.env.example`）。未配置 `DATABASE_URL` 时沿用本机 SQLite；多机部署按下方「多机运行与共用中心数据库」配置。
 
 ## 核心配置
 
@@ -132,23 +132,32 @@ douyin:
 - 历史记录 `/api/stats/events` 返回 `account` 字段，并支持 `account` 过滤，便于后续按账号查看与汇总。
 - 历史旧数据没有账号值，不会命中任何具名账号的去重查询。
 
-## 多机运行与数据汇总
+## 多机运行与共用中心数据库
 
-每台电脑各自运行本项目（各自登录抖音客户端，鼠标/截图都发生在本机），由从机定时把增量记录上报到主电脑统一汇总：
+每台电脑各自运行点击操作（各自登录抖音客户端，鼠标/截图都发生在本机），**共用主电脑 Docker 里的 PostgreSQL 中心库**；搜索关键词、意向词与话术仍由各机 `backend/config/default.yaml` 独立配置。
 
-1. 主电脑以局域网监听模式启动后端（`HOST=0.0.0.0 ./start_server.sh start`），记录局域网 IP（如 `192.168.1.200`）；其他电脑可直接访问 `http://192.168.1.200:8088` 查看汇总后的后台。可选在主电脑设置 `SYNC_TOKEN` 环境变量开启上报鉴权，并只开放可信内网。
-2. 每台从机 `git clone` 本项目，按「快速开始」装好依赖和 `.env.local`，正常启动任务；从机用不同 `account` 标识区分（如 `account_a`、`account_b`）。
-3. 从机运行上报脚本（只用标准库，支持 macOS / Windows / Linux）：
+1. 主电脑安装 Docker / OrbStack 后启动中心库（数据保存在 Docker 卷 `douyin_pgdata`，不落在项目目录）：
 
 ```bash
-python sync_report.py --server http://192.168.1.200:8088 --machine-id mac-02 --interval 60
-# 或部分内网隔离场景先单次上报验证
-python sync_report.py --server http://192.168.1.200:8088 --machine-id mac-02 --once
+DB_PASSWORD=<强密码> docker compose up -d
+# 或把 DB_PASSWORD 写入 .env.local 后：docker compose --env-file .env.local up -d
+docker compose ps        # 期望 douyin_center_db 状态 healthy
 ```
 
-若主电脑设置了 `SYNC_TOKEN`，从机追加 `--token <同一令牌>`。
+   主电脑防火墙放行 TCP `5432`（仅可信内网），记录局域网 IP（如 `192.168.1.200`）。
 
-主库按 `machine_id:table:remote_id` 生成 `sync_key` 幂等去重（重复上报不会产生重复记录），同时把从机的 `click_event_id` 映射到主库自增 id；主电脑的历史、今日统计、报表直接展示合并后的数据。`GET /api/sync/status` 可查看各从机已汇总条数。当前去重与每日上限仍是各从机本地口径，如需全局去重可在后续接入主库查询。
+2. 主电脑与每台从机的 `.env.local` 填入同一条中心库地址和各自的 DeepSeek 密钥：
+
+```bash
+DEEPSEEK_API_KEY=sk-你的密钥
+DATABASE_URL=postgresql://douyin:<强密码>@192.168.1.200:5432/douyin
+```
+
+3. 每台从机 `git clone` 本项目、`pip install -r backend/requirements.txt`，各自修改 `backend/config/default.yaml` 的 `search_keyword` / `intent_keywords` / `templates`，用不同 `account` 标识启动任务（如 `account_a`、`account_b`）。启动时 `init_db()` 会自动幂等建表，之后所有点击、私信、去重、每日上限与历史统计都直接读写中心库，**全局去重即时生效**，无需运行 `sync_report.py`（中心库模式下 `/api/sync/ingest` 已禁用上报）。
+
+4. 主电脑可用 `HOST=0.0.0.0 ./start_server.sh start`（Windows：`.\start_server.ps1 -BindHost 0.0.0.0 start`）开放后台，其他电脑访问 `http://192.168.1.200:8088` 查看统一数据。
+
+> 旧版「各机本地 SQLite + `sync_report.py` 定时汇总」代码保留兼容，但中心库模式下不再使用。
 
 ## 兜底与边界处理
 
@@ -177,20 +186,23 @@ python sync_report.py --server http://192.168.1.200:8088 --machine-id mac-02 --o
 auto_click/
 ├── backend/
 │   ├── app/
-│   │   ├── api/            # FastAPI 路由：config / model / stats / task / window
+│   │   ├── api/            # FastAPI 路由：config / model / stats / task / logs / calibration / sync
 │   │   ├── core/           # 抖音状态机、窗口截图、VLM/OCR、动作执行
-│   │   ├── models/         # SQLite 数据模型与事件记录
+│   │   ├── models/         # SQLite / PostgreSQL 中心库数据模型与事件记录
 │   │   ├── services/       # 配置服务
 │   │   └── utils/          # 路径、日志
 │   ├── config/             # 运行配置
 │   └── tests/              # 无 GUI 依赖的单元测试
 ├── frontend/
 │   └── src/
-│       ├── views/          # 控制台 / 监控 / 运行配置 / 历史 / 报表 / 设置
+│       ├── views/          # 控制台 / 监控 / 运行配置 / 历史 / 报表 / 实时日志 / 设置
 │       ├── components/     # 悬浮终端 / 模型配置 / 结果弹窗
 │       ├── stores/         # Pinia 状态
 │       └── api/            # 后端接口封装
-├── start_server.sh         # 后端服务启动/停止/状态脚本
+├── start_server.sh         # macOS 后端服务启动/停止/状态脚本
+├── start_server.ps1        # Windows 后端服务启动/停止/状态脚本
+├── docker-compose.yml      # 主电脑 Docker PostgreSQL 中心库
+├── .env.example            # 密钥与中心库地址配置模板
 └── docs/api.md             # API 说明
 ```
 
