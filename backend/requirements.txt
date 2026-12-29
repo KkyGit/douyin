@@ -17,6 +17,7 @@ pywebview==6.2.1
 
 # 浏览器与系统操作
 pyautogui==0.9.54          # 鼠标键盘自动化（依赖 Pillow/pygetwindow/pymsgbox）
+pyperclip==1.9.0           # 中文输入：剪贴板粘贴（type_chinese 运行时依赖）
 psutil==6.1.1              # 进程检测（桌面应用窗口）
 
 # 平台相关的系统交互（app/core/platform.py 按平台自动选择后端）
