@@ -6,7 +6,6 @@ __pycache__/
 *.egg-info/
 .env
 .env.local
-docs/新机数据库凭证.md
 .venv/
 
 # Node
