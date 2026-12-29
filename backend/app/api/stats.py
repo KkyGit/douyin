@@ -102,6 +102,7 @@ def _stats_for_date(
     ends = [v for v in (click.get("last_click"), msg.get("last_send")) if v]
     return {
         "date": date_str,
+        "account": account or "",
         "clicked_count": int(click.get("clicked_count") or 0),
         "sent_count": sent_count,
         "unique_users": _unique_sent_users(date_str, account),
@@ -132,6 +133,39 @@ async def get_today_stats(
     if not isinstance(account, str):
         account = None
     return _stats_for_date(_today_str(), _daily_limit(), account)
+
+
+# ----------------- 按账号汇总 -----------------
+
+
+@router.get("/accounts")
+async def get_account_stats(
+    date: Optional[str] = Query(None, description="YYYY-MM-DD（本地日期），默认今日"),
+) -> dict:
+    """指定日期各账号汇总：主机查看今天哪些账号跑了、各发多少；从机查看今日活跃账号数"""
+    if not isinstance(date, str) or not date.strip():
+        date = _today_str()
+    limit = _daily_limit()
+    rows = query_all(
+        """
+        SELECT account FROM (
+            SELECT account FROM douyin_click_events WHERE date(click_time) = ?
+            UNION
+            SELECT account FROM douyin_messages WHERE date(send_time) = ?
+        )
+        """,
+        (date, date),
+    )
+    accounts = sorted({str(r.get("account") or "").strip() for r in rows if str(r.get("account") or "").strip()})
+    items = [_stats_for_date(date, limit, acc) for acc in accounts]
+    items.sort(key=lambda x: (-x["sent_count"], -x["clicked_count"], x["account"]))
+    return {
+        "date": date,
+        "account_count": len(accounts),
+        "accounts": accounts,
+        "items": items,
+        "total": _stats_for_date(date, limit, None),
+    }
 
 
 # ----------------- 事件明细 -----------------

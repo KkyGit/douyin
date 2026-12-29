@@ -34,6 +34,7 @@ let loadSeq = 0
 const filterStatus = ref<StatusFilter>('')
 const filterDate = ref<string>('')
 const filterUsername = ref('')
+const filterAccount = ref('')
 const filterIntentOnly = ref(false)
 const filterVideoIndex = ref('')
 
@@ -54,6 +55,7 @@ const hasFilter = computed(
     filterStatus.value !== '' ||
     filterDate.value !== '' ||
     filterUsername.value !== '' ||
+    filterAccount.value !== '' ||
     filterIntentOnly.value ||
     filterVideoIndex.value !== '',
 )
@@ -88,6 +90,7 @@ async function load() {
       offset: (page.value - 1) * pageSize.value,
       status: filterStatus.value || undefined,
       date: filterDate.value || undefined,
+      account: filterAccount.value || undefined,
       username: filterUsername.value || undefined,
       intent_only: filterIntentOnly.value || undefined,
       video_index:
@@ -115,6 +118,7 @@ function handleReset() {
   filterStatus.value = ''
   filterDate.value = ''
   filterUsername.value = ''
+  filterAccount.value = ''
   filterIntentOnly.value = false
   filterVideoIndex.value = ''
   page.value = 1
@@ -207,6 +211,17 @@ onMounted(() => {
             style="width: 180px"
             :clearable="true"
             @change="handleSearch"
+          />
+        </div>
+        <div class="filter-item">
+          <span class="filter-label">账号</span>
+          <el-input
+            v-model="filterAccount"
+            placeholder="按账号筛选"
+            clearable
+            style="width: 150px"
+            @keyup.enter="handleSearch"
+            @clear="handleSearch"
           />
         </div>
         <div class="filter-item">

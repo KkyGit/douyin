@@ -15,7 +15,8 @@ import {
 } from '@element-plus/icons-vue'
 import StatCard from '@/components/StatCard.vue'
 import StartConfirmDialog from '@/components/StartConfirmDialog.vue'
-import { getTodayStats } from '@/api/stats'
+import { getAccountStats, getTodayStats } from '@/api/stats'
+import type { DouyinAccountStatsResponse, DouyinAccountSummary } from '@/api/stats'
 import type { DouyinTodayStats, TaskState } from '@/api/types'
 import { useAccountStore } from '@/stores/account'
 import { useConfigStore } from '@/stores/config'
@@ -28,6 +29,7 @@ const taskStore = useTaskStore()
 
 const stats = ref<DouyinTodayStats | null>(null)
 const statsLoading = ref(false)
+const accountSummary = ref<DouyinAccountStatsResponse | null>(null)
 const showStartConfirm = ref(false)
 // 默认取后台配置的搜索关键词；用户手动改过则以输入值为准（清空则不检索）
 const keywordOverride = ref<string | null>(null)
@@ -98,11 +100,20 @@ const progressStatus = computed<'success' | 'exception' | undefined>(() => {
   return undefined
 })
 
+async function loadAccountSummary() {
+  try {
+    accountSummary.value = await getAccountStats()
+  } catch {
+    // 汇总失败不阻断主统计
+  }
+}
+
 async function loadStats() {
-  if (!accountStore.account) return
   statsLoading.value = true
   try {
-    stats.value = await getTodayStats(accountStore.account)
+    // 留空当前账号时展示全部账号合计；填写账号时展示该账号在中心库的今日合计
+    stats.value = await getTodayStats(accountStore.account || undefined)
+    await loadAccountSummary()
   } catch (e) {
     ElMessage.error((e as Error)?.message || '加载今日统计失败')
   } finally {
@@ -125,7 +136,7 @@ async function handleQuickStart() {
     return
   }
   if (!accountStore.account) {
-    ElMessage.warning('请先在右上角选择当前账号后再启动')
+    ElMessage.warning('请先在右上角填写当前账号后再启动')
     accountStore.requestSelect()
     return
   }
@@ -134,7 +145,7 @@ async function handleQuickStart() {
 
 async function handleStartConfirm() {
   if (!accountStore.account) {
-    ElMessage.warning('请先在右上角选择当前账号后再启动')
+    ElMessage.warning('请先在右上角填写当前账号后再启动')
     accountStore.requestSelect()
     return
   }
@@ -185,8 +196,12 @@ function gotoConfig() {
   router.push('/config')
 }
 
+function selectAccountRow(row: DouyinAccountSummary) {
+  if (row.account) accountStore.switchAccount(row.account)
+}
+
 onMounted(() => {
-  if (accountStore.account) loadStats()
+  loadStats()
   configStore.loadConfig()
   taskStore.refreshStatus()
 })
@@ -279,6 +294,54 @@ onMounted(() => {
           suffix="回复/转化"
           :loading="statsLoading"
         />
+      </el-col>
+    </el-row>
+
+    <!-- 今日各账号汇总：主机看哪些账号跑了，从机看今日活跃账号数 -->
+    <el-row :gutter="16" class="dashboard-row">
+      <el-col :span="24">
+        <el-card shadow="hover">
+          <template #header>
+            <div class="card-header">
+              <span class="card-header__title">
+                今日各账号汇总
+                <el-tag size="small" type="info" style="margin-left: 8px">
+                  今日活跃账号 {{ accountSummary?.account_count ?? 0 }} 个
+                </el-tag>
+                <el-tag v-if="!accountStore.account" size="small" type="success" style="margin-left: 6px">
+                  全部账号合计
+                </el-tag>
+              </span>
+              <el-button text :icon="Refresh" :loading="statsLoading" @click="loadStats">
+                刷新汇总
+              </el-button>
+            </div>
+          </template>
+          <el-table
+            :data="accountSummary?.items ?? []"
+            size="small"
+            empty-text="今日暂无账号数据"
+            @row-click="selectAccountRow"
+          >
+            <el-table-column prop="account" label="账号" min-width="140" show-overflow-tooltip />
+            <el-table-column prop="clicked_count" label="点击头像" width="100" />
+            <el-table-column prop="sent_count" label="已发私信" width="100" />
+            <el-table-column prop="duplicate_skipped" label="去重跳过" width="100" />
+            <el-table-column prop="total_skipped" label="跳过总数" width="100" />
+            <el-table-column label="操作" width="120">
+              <template #default="{ row }">
+                <el-button link type="primary" @click.stop="selectAccountRow(row)">
+                  按此账号筛选
+                </el-button>
+              </template>
+            </el-table-column>
+          </el-table>
+          <div v-if="accountStore.account" class="account-summary__footer">
+            <el-button link type="primary" @click="accountStore.clearAccount()">
+              清除账号筛选，查看全部账号合计
+            </el-button>
+          </div>
+        </el-card>
       </el-col>
     </el-row>
 
@@ -474,5 +537,9 @@ onMounted(() => {
 }
 .task-brief__progress {
   width: 100%;
+}
+.account-summary__footer {
+  margin-top: 8px;
+  text-align: right;
 }
 </style>

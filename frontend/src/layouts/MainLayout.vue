@@ -69,7 +69,7 @@ function handleSelect(index: string) {
 function commitAccount() {
   const value = accountInput.value.trim()
   if (!value) {
-    accountInput.value = accountStore.account
+    if (accountStore.account) accountStore.clearAccount()
     return
   }
   if (value === accountStore.account) return

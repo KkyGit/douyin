@@ -277,3 +277,21 @@ def test_today_stats_account_filter(temp_db):
     assert all_accounts["sent_count"] == 2
 
 
+
+def test_account_stats_breakdown(temp_db):
+    """按账号汇总返回今日活跃账号数与每个账号明细，合计等于全账号统计"""
+    db.record_douyin_click("a用户", 100, 200, account="account_a")
+    db.record_douyin_message("a用户", "你好", status="sent", account="account_a")
+    db.record_douyin_click("b用户", 100, 300, account="account_b")
+    db.record_douyin_click("b2用户", 100, 400, account="account_b")
+    db.record_douyin_message("b用户", "你好", status="sent", account="account_b")
+
+    res = asyncio.run(stats_api.get_account_stats())
+    assert res["account_count"] == 2
+    assert res["accounts"] == ["account_a", "account_b"]
+    assert res["total"]["sent_count"] == 2
+    assert res["total"]["clicked_count"] == 3
+    by_account = {item["account"]: item for item in res["items"]}
+    assert by_account["account_a"]["sent_count"] == 1
+    assert by_account["account_b"]["sent_count"] == 1
+    assert by_account["account_b"]["clicked_count"] == 2

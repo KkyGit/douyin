@@ -5,12 +5,29 @@ import type { ConversionUpdatePayload, DouyinEvent, DouyinTodayStats } from './t
 export const getTodayStats = (account?: string) =>
   api.get<DouyinTodayStats>('/stats/today', { params: account ? { account } : {} })
 
+export interface DouyinAccountSummary extends DouyinTodayStats {
+  account: string
+}
+
+export interface DouyinAccountStatsResponse {
+  date: string
+  account_count: number
+  accounts: string[]
+  items: DouyinAccountSummary[]
+  total: DouyinTodayStats
+}
+
+// 获取今日/指定日期各账号汇总（主机看哪些账号跑了，从机看今日活跃账号数）
+export const getAccountStats = (date?: string) =>
+  api.get<DouyinAccountStatsResponse>('/stats/accounts', { params: date ? { date } : {} })
+
 // 获取私信历史 / 评论点击记录（分页）
 export const getEvents = (params: {
   limit?: number
   offset?: number
   status?: string
   date?: string
+  account?: string
   username?: string
   /** 来源视频序号 */
   video_index?: number

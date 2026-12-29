@@ -35,11 +35,22 @@ export const useAccountStore = defineStore('account', () => {
     return true
   }
 
+  function clearAccount() {
+    account.value = ''
+    confirmed.value = false
+    try {
+      localStorage.removeItem(ACCOUNT_STORAGE_KEY)
+    } catch {
+      // 忽略存储不可用
+    }
+  }
+
   return {
     account,
     confirmed,
     selectRequest,
     requestSelect,
     switchAccount,
+    clearAccount,
   }
 })
