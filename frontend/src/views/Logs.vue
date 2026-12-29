@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
-import { Refresh, Search, Delete } from '@element-plus/icons-vue'
+import { Refresh, Search, Delete, Monitor } from '@element-plus/icons-vue'
+import { ElMessage } from 'element-plus'
 import { api } from '@/api/index'
 
 type LogEntry =
@@ -34,6 +35,9 @@ const onlyWait = ref(false)
 const autoFollow = ref(true)
 const viewMode = ref<'all' | 'flow'>('all')
 const loading = ref(false)
+const calibrating = ref(false)
+const showCalibration = ref(false)
+const calibration = ref<Record<string, unknown> | null>(null)
 const lastUpdate = ref('')
 const fileSize = ref(0)
 const errorMessage = ref('')
@@ -141,6 +145,20 @@ function resetAndFetch() {
   fetchTail(true)
 }
 
+async function runCalibration() {
+  calibrating.value = true
+  try {
+    const data = await api.post<Record<string, unknown>>('/calibration/check')
+    calibration.value = data
+    showCalibration.value = true
+    if (!data.ok) ElMessage.warning(String(data.error || '自检未通过'))
+  } catch (e: unknown) {
+    ElMessage.error(e instanceof Error ? e.message : '屏幕自检请求失败')
+  } finally {
+    calibrating.value = false
+  }
+}
+
 const FLOW_RE = /\[流水\] 用户=「([^」]*)」 \| 按钮=(.*?) \| 判断=(.*?) \| 私信=(.*?) \| 结果=(.*)$/
 
 function parseFlow(entry: LogEntry): FlowRow | null {
@@ -223,6 +241,7 @@ onUnmounted(() => {
         </el-radio-group>
         <el-switch v-if="viewMode === 'all'" v-model="onlyWait" size="small" active-text="只看等待/卡顿" />
         <el-switch v-if="viewMode === 'all'" v-model="autoFollow" size="small" active-text="自动跟随" />
+        <el-button size="small" :icon="Monitor" :loading="calibrating" @click="runCalibration">屏幕自检</el-button>
         <el-button size="small" :icon="Refresh" :loading="loading" @click="fetchTail()">刷新</el-button>
         <el-button size="small" :icon="Delete" @click="resetAndFetch">重载尾部</el-button>
       </div>
@@ -286,6 +305,26 @@ onUnmounted(() => {
         <div v-if="!visibleEntries.length" class="log-empty">暂无日志，等待新输出...</div>
       </div>
     </el-card>
+
+    <el-dialog v-model="showCalibration" title="屏幕自适应自检" width="560px">
+      <template v-if="calibration">
+        <el-descriptions :column="2" border size="small" class="cal-meta">
+          <el-descriptions-item label="窗口矩形">{{ calibration.window_rect || '-' }}</el-descriptions-item>
+          <el-descriptions-item label="归一化截图">{{ calibration.screenshot_size || '-' }}</el-descriptions-item>
+          <el-descriptions-item label="基准宽度">{{ calibration.canonical_width || '-' }}</el-descriptions-item>
+          <el-descriptions-item label="坐标换算系数">{{ calibration.coordinate_scale ?? '-' }}</el-descriptions-item>
+        </el-descriptions>
+        <div class="cal-title">关键像素检测命中</div>
+        <el-descriptions :column="1" border size="small">
+          <el-descriptions-item v-for="(val, key) in (calibration.detections as Record<string, unknown> || {})" :key="String(key)" :label="String(key)">
+            {{ typeof val === 'object' ? JSON.stringify(val) : val }}
+          </el-descriptions-item>
+        </el-descriptions>
+        <div v-if="(calibration.hints as string[] | undefined)?.length" class="cal-hints">
+          <div v-for="(h, i) in (calibration.hints as string[])" :key="i">• {{ h }}</div>
+        </div>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -389,5 +428,19 @@ onUnmounted(() => {
   color: #6e7681;
   padding: 20px;
   text-align: center;
+}
+.cal-meta {
+  margin-bottom: 14px;
+}
+.cal-title {
+  font-weight: 600;
+  margin: 0 0 8px;
+  color: #303133;
+}
+.cal-hints {
+  margin-top: 12px;
+  font-size: 12px;
+  color: #e6a23c;
+  line-height: 1.8;
 }
 </style>

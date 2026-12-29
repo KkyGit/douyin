@@ -19,6 +19,11 @@ from app.utils.paths import get_data_dir
 
 logger = get_logger(__name__)
 
+# 像素检测阈值按 3024 宽度标定：不同分辨率/缩放的机器统一等比归一化到该宽度，
+# 使头像、展开横线、红色感叹号等像素特征在各机型上保持同一尺度；
+# _calibrated_scale 用归一化后的截图宽 ÷ 实际窗口宽，点击坐标仍能准确映射回屏幕。
+_CANONICAL_WIDTH = 3024
+
 # 抖音窗口标题必须是「抖音」本身或抖音网页版标题，不能只做子串匹配：
 # 否则「抖音截流文档.md」这类 Typora/编辑器文档窗会抢先命中，截图/点击全落到文档上。
 _DOUYIN_PROC_KEYS = ("douyin", "抖音")
@@ -222,7 +227,19 @@ class BrowserController:
         # 抖音窗口可能在后台/其它 Space：按窗口 ID 直接截取窗口的真实内容，
         # 而非截屏幕再裁剪（否则会截到挡在前面的 IDE/浏览器窗口）。
         img = plat.grab_window_direct(hwnd, str(shot_path))
-        # 用「窗口截图尺寸 / 窗口矩形尺寸」直接得到截图→屏幕坐标的缩放因子，
+        raw_w, raw_h = img.width, img.height
+        # 等比缩放到标定基准宽度（如 1920 宽屏 → 3024），让像素检测跨分辨率通用
+        if raw_w > 0 and abs(raw_w - _CANONICAL_WIDTH) > 20:
+            from PIL import Image
+            ratio = _CANONICAL_WIDTH / raw_w
+            target = (_CANONICAL_WIDTH, max(1, int(round(raw_h * ratio))))
+            orig = img
+            img = orig.resize(target, Image.Resampling.LANCZOS)
+            orig.close()
+            img.save(str(shot_path))
+            logger.info("屏幕尺度自适应: 原截图 %dx%d → 归一化 %dx%d (×%.3f)",
+                        raw_w, raw_h, img.width, img.height, ratio)
+        # 用「归一化截图尺寸 / 窗口矩形尺寸」得到归一化坐标→屏幕坐标的缩放因子，
         # 避免每次坐标换算都再抓一次全屏（grab_screen_all）做校准。
         try:
             rect = self.get_douyin_window_rect()

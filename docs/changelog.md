@@ -63,6 +63,8 @@
   涉及：`douyin_worker.py`(_log_flow/_flow_start/_flow_add/_flow_skip 及各动作节点) `frontend/src/views/Logs.vue` `tests/test_douyin_worker.py`（新增 1 例）
 - **[多机] 各机独立点击 + 增量汇总到主电脑**：新增 `POST /api/sync/ingest` 与 `GET /api/sync/status`，两业务表加 `sync_key` 唯一索引（`machine_id:table:remote_id`）保证幂等，并映射从机 `click_event_id` 到主库 id；新增零依赖从机上报脚本 `sync_report.py`（按 id 游标增量上报，支持 `--once`/`--interval`/`--token`），主库历史/统计/报表直接汇总展示。可选 `SYNC_TOKEN` 鉴权。
   涉及：`api/sync.py`(新增) `api/router.py` `models/database.py` `sync_report.py`(新增) `README.md` `.gitignore` `tests/test_sync_api.py`(新增 2 例)
+- **[适配] 新机屏幕尺度自适应与一键自检**：原绝对像素阈值按 3024 宽标定，1920×1080 等新机漏检/误检。修复：`browser.py` 截图后等比归一化到 3024 宽再做像素检测，并以归一化尺寸 ÷ 窗口矩形校准点击坐标缩放；新增 `POST /api/calibration/check` 与「实时日志 → 屏幕自检」按钮，输出窗口矩形、归一化尺寸、换算系数及头像/展开链接/评论图标/发送失败感叹号命中数与建议；迁移清单补分辨率/缩放查看命令。
+  涉及：`browser.py`(take_douyin_screenshot) `api/calibration.py`(新增) `api/router.py` `frontend/src/views/Logs.vue` `docs/新机迁移清单.md` `tests/test_screen_adaptation.py`(新增 2 例)
 
 ## v3.3.26 (2026-08-27)
 

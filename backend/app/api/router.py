@@ -8,6 +8,7 @@ from fastapi import APIRouter
 
 from app.core.platform import IS_WINDOWS
 
+from app.api.calibration import router as calibration_router
 from app.api.config import config_router
 from app.api.logs import router as logs_router
 from app.api.model import router as model_router
@@ -177,3 +178,4 @@ api_router.include_router(stats_router)
 api_router.include_router(model_router)
 api_router.include_router(logs_router)
 api_router.include_router(sync_router)
+api_router.include_router(calibration_router)
