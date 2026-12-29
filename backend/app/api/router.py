@@ -55,7 +55,8 @@ async def health() -> dict:
 async def diagnostics() -> dict:
     """一键排障：角色、中心库连通性、抖音窗口尺寸与最近日志（供从机直接发回分析）"""
     from app.api.logs import _read_tail
-    from app.core.browser import BrowserController
+    from app.core.browser import BrowserController, _is_douyin_title
+    from app.core.platform import get_window_rect, list_windows
     from app.main import app
     from app.models.database import get_database_url, query_one, use_remote_db
     from app.utils.paths import get_log_dir
@@ -75,6 +76,20 @@ async def diagnostics() -> dict:
     url = get_database_url()
     db_target = url.split("@")[-1] if "@" in url else ("本机 SQLite" if not use_remote_db() else "已配置")
 
+    candidates = []
+    try:
+        for wid, title, _proc in list_windows(include_all=True):
+            if _is_douyin_title(title) or "抖音" in str(title):
+                r = get_window_rect(wid)
+                candidates.append({
+                    "hwnd": wid,
+                    "title": str(title)[:80],
+                    "rect": list(r) if r else None,
+                    "size": [r[2] - r[0], r[3] - r[1]] if r else None,
+                })
+    except Exception as e:
+        candidates = [{"error": str(e)[:150]}]
+
     log_path = get_log_dir() / "douyin_dm.log"
     lines, _ = _read_tail(log_path, 80) if log_path.exists() else ([], 0)
     return {
@@ -87,6 +102,7 @@ async def diagnostics() -> dict:
             "size": [rect_w, rect_h],
             "healthy": healthy,
             "hint": "" if healthy else "未找到抖音窗口或高度过小（可能最小化）：点任务栏图标还原并最大化",
+            "candidates": candidates,
         },
         "recent_logs": lines[-60:],
     }
