@@ -3205,6 +3205,57 @@ class DouyinWorker:
             return None
         return sx, sy
 
+    def _profile_neutral_point(self, shot: str) -> Optional[tuple[int, int]]:
+        """动态求主页标题栏的空白安全点：位于返回箭头与主页可用区右边界中间。
+
+        用于移开光标/点击空白处关闭「举报账号/拉黑」弹出菜单，不会点到关注、
+        私信、分享主页或「…」按钮；随消息面板开关导致的布局变化自动移动。
+        """
+        try:
+            with Image.open(shot) as img:
+                arr = np.asarray(img.convert("RGB"))
+            h, w = arr.shape[:2]
+            right = self._profile_area_right(arr)
+            back = self._detect_profile_back_arr(arr)
+            bx = back[0] if back else int(w * 0.07)
+            dm_btn = self._detect_profile_dm_button_arr(arr)
+            py = dm_btn[1] if dm_btn else int(h * 0.12)
+            return (bx + right) // 2, py
+        except Exception as e:
+            logger.warning("主页空白安全点定位失败: %s", e)
+            return None
+
+    def _park_cursor_off_profile_actions(self, shot: str) -> Optional[tuple[int, int]]:
+        """把光标移到主页按钮行空白处，避免悬停「…」弹出菜单挡住私信按钮。"""
+        pt = self._profile_neutral_point(shot)
+        if pt is None:
+            return None
+        sx, sy = self.browser.douyin_screenshot_to_screen(*pt)
+        self.action.move_to(sx, sy, description="移开光标避免主页弹出菜单遮挡私信按钮")
+        return pt
+
+    def _has_profile_popup_menu(self, shot: str) -> bool:
+        """检测主页「分享主页 …」弹出的「举报账号/拉黑」深色菜单。"""
+        try:
+            with Image.open(shot) as img:
+                arr = np.asarray(img.convert("RGB"))
+            ih, iw = arr.shape[:2]
+            bx0, by0, _bx1, by1 = self._profile_top_action_bounds(arr)
+            crop_ratio = (
+                max(0.0, (bx0 - int(iw * 0.10)) / iw),
+                by0 / ih,
+                1.0,
+                min(1.0, (by1 + int(ih * 0.35)) / ih),
+            )
+            res = self.vlm.find_douyin_element(
+                shot, "深色悬浮菜单，里面有「举报账号」和「拉黑」两项（不是关注或私信按钮）",
+                crop_ratio=crop_ratio,
+            )
+            return bool(res.get("found"))
+        except Exception as e:
+            logger.warning("主页弹出菜单检测失败: %s", e)
+            return False
+
     def _try_direct_dm_by_reopen(
         self, shot: str, target: str,
     ) -> tuple[Optional[str], Optional[tuple[tuple[int, int], Optional[tuple[int, int]]]]]:
@@ -3212,7 +3263,10 @@ class DouyinWorker:
 
         抖音电脑版实况：主页第一次点「私信」打开的是「消息」会话列表，目标
         用户可能不在列表里；关闭列表后再点一次主页「私信」，会直接进入该主页
-        用户的个人私聊窗口。全程动态检测关闭 X 与私信按钮，不写死坐标或比例。
+        用户的个人私聊窗口。关闭面板后主页会撑满窗口，光标若停在原关闭 X 处
+        会悬停「分享主页 …」弹出「举报账号/拉黑」菜单挡住私信按钮，因此立刻
+        把光标移到动态空白安全点，必要时先关掉菜单再点私信。
+        全程动态检测关闭 X 与私信按钮，不写死坐标或比例。
         返回 (最新截图, (输入框, 发送按钮))；未直达时输入框为 None。
         """
         if not self._pending_user or self.dry_run:
@@ -3231,13 +3285,30 @@ class DouyinWorker:
         self._set_step(f"消息列表未出现「{target}」：关闭列表，再次点击主页私信直达个人聊天...")
         cx, cy = self.browser.douyin_screenshot_to_screen(*close)
         self._click(cx, cy, "关闭消息列表")
+        self._park_cursor_off_profile_actions(shot)
         self._wait("after_click")
         profile_shot = self.browser.take_douyin_screenshot(
             filename="dy_profile_reopen.png", quiet=True,
         )
         if not profile_shot:
             return None, None
-        dm_btn = self._locate_profile_dm_button(profile_shot)
+        # 像素先判按钮；未命中时先排查看不见的弹出菜单，防止 VLM 误点「举报/拉黑」
+        dm_btn = self._detect_profile_dm_button(profile_shot)
+        if dm_btn is None:
+            if self._has_profile_popup_menu(profile_shot):
+                logger.warning("主页「…」弹出菜单遮挡私信按钮，点击空白处关闭后重试")
+                neutral = self._profile_neutral_point(profile_shot)
+                if neutral is not None:
+                    nx, ny = self.browser.douyin_screenshot_to_screen(*neutral)
+                    self._click(nx, ny, "点击主页空白处关闭弹出菜单")
+                    self._park_cursor_off_profile_actions(profile_shot)
+                    self._wait("after_click")
+                    fresh = self.browser.take_douyin_screenshot(
+                        filename="dy_profile_menu_closed.png", quiet=True,
+                    )
+                    if fresh:
+                        profile_shot = fresh
+            dm_btn = self._locate_profile_dm_button(profile_shot)
         if dm_btn is None:
             logger.warning("关闭消息列表后未检出主页私信按钮，回退消息列表流程")
             return profile_shot, None
@@ -3247,6 +3318,7 @@ class DouyinWorker:
             judgment="关闭消息列表后再次点击主页私信",
         )
         self._click(bx, by, "再次点击主页私信按钮")
+        self._park_cursor_off_profile_actions(profile_shot)
         self._wait("after_click")
         dm_shot = self.browser.take_douyin_screenshot(
             filename="dy_dm_reopen.png", quiet=True,

@@ -3294,15 +3294,18 @@ def test_action_send_dm_reopens_profile_to_reach_direct_chat(monkeypatch):
     w.wait["inbox_settle"] = 0.1
     w._pending_user = "乐悠悠✔"
     w._pending_message = "你好"
-    w._detected_inputs = 0
     w._detect_dm_input_send = lambda s: (
-        (None, None) if s == inbox_shot else ((2500, 1500), (2900, 1500))
+        ((2500, 1500), (2900, 1500))
+        if any("再次点击主页私信按钮" in c[2] for c in clicks)
+        else (None, None)
     )
     w._locate_profile_dm_button = lambda s: (2100, 250)
     w._detect_dm_close_x_arr = lambda arr: (2960, 165)
     w._verify_state = lambda *a, **k: True
-    reopen_shots = iter([inbox_shot, "dy_dm_reopen.png"])
-    browser.take_douyin_screenshot.side_effect = lambda **k: next(reopen_shots, "dy_dm_reopen.png")
+    vlm.find_douyin_element.side_effect = None
+    vlm.find_douyin_element.return_value = {"found": False}
+    reopen_shots = iter([inbox_shot, inbox_shot])
+    browser.take_douyin_screenshot.side_effect = lambda **k: next(reopen_shots, inbox_shot)
     clicks = []
     w._click = lambda x, y, desc: clicks.append((x, y, desc))
     monkeypatch.setattr(
@@ -3335,6 +3338,8 @@ def test_action_send_dm_reopen_still_inbox_falls_back_to_search(monkeypatch):
     w._locate_profile_dm_button = lambda s: (2100, 250)
     w._detect_dm_close_x_arr = lambda arr: (2960, 165)
     w._verify_state = lambda *a, **k: True
+    vlm.find_douyin_element.side_effect = None
+    vlm.find_douyin_element.return_value = {"found": False}
     browser.take_douyin_screenshot.return_value = inbox_shot
     monkeypatch.setattr(
         vlm, "find_douyin_conversation",
@@ -3352,6 +3357,50 @@ def test_action_send_dm_reopen_still_inbox_falls_back_to_search(monkeypatch):
     assert w.action.type_chinese.call_args.args[0] == "乐悠悠✔"
     assert (2500, 420, "点击目标用户会话") in clicks
     assert w._from_inbox is True
+    td.cleanup()
+
+
+def test_action_send_dm_reopen_dismisses_profile_popup_menu(monkeypatch):
+    """关闭列表后弹出「举报账号/拉黑」菜单挡住私信按钮时，先点空白处关闭再点私信"""
+    from PIL import Image, ImageDraw
+
+    td = tempfile.TemporaryDirectory()
+    inbox_shot = str(Path(td.name) / "inbox.png")
+    img = Image.new("RGB", (3024, 1674), (30, 32, 40))
+    ImageDraw.Draw(img).rectangle((2300, 160, 2700, 220), fill=(70, 71, 80))
+    img.save(inbox_shot)
+
+    w, vlm, browser, _ = make_worker(state_seq=["dm"])
+    w.wait["inbox_settle"] = 0.1
+    w._pending_user = "乐悠悠✔"
+    w._pending_message = "你好"
+    w._detect_profile_dm_button = lambda s: None  # 菜单遮住了私信按钮
+    w._locate_profile_dm_button = lambda s: (2100, 250)
+    w._detect_dm_close_x_arr = lambda arr: (2960, 165)
+    w._verify_state = lambda *a, **k: True
+    vlm.find_douyin_element.side_effect = None
+    vlm.find_douyin_element.return_value = {"found": True}  # 检出弹出菜单
+    browser.take_douyin_screenshot.return_value = inbox_shot
+    clicks = []
+    w._click = lambda x, y, desc: clicks.append((x, y, desc))
+    w._detect_dm_input_send = lambda s: (
+        ((2500, 1500), (2900, 1500))
+        if any("再次点击主页私信按钮" in c[2] for c in clicks)
+        else (None, None)
+    )
+    monkeypatch.setattr(
+        vlm, "find_douyin_conversation",
+        lambda *a, **k: pytest.fail("关掉菜单后直达个人聊天，不应搜索消息列表"),
+    )
+
+    w._action_send_dm(inbox_shot, "乐悠悠✔")
+
+    descs = [c[2] for c in clicks]
+    assert "点击主页空白处关闭弹出菜单" in descs
+    assert "再次点击主页私信按钮" in descs
+    assert descs.index("点击主页空白处关闭弹出菜单") < descs.index("再次点击主页私信按钮")
+    assert w.action.move_to.call_count >= 2  # 关列表后和关菜单后都把光标移开
+    assert w.action.type_chinese.call_args.args[0] == "你好"
     td.cleanup()
 
 
