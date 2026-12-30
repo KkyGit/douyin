@@ -2873,3 +2873,55 @@ def test_profile_and_inbox_split_uses_dynamic_anchor(monkeypatch, tmp_path: Path
     assert clicks == [(2180, 235, "点击私信按钮")]
 
 
+def test_duplicate_avatar_indices_groups_self_replies():
+    """同屏相同头像（自评/自己回复自己）按缩略图像素比对归组"""
+    import numpy as np
+    from PIL import Image, ImageDraw
+
+    img = Image.new("RGB", (908, 1674), (30, 32, 40))
+    d = ImageDraw.Draw(img)
+    for cx, cy in ((100, 260), (190, 600), (100, 940)):
+        d.ellipse((cx - 40, cy - 40, cx + 40, cy + 40), fill=(200, 120, 40))
+        d.rectangle((cx - 15, cy - 15, cx + 15, cy + 15), fill=(70, 40, 20))
+    arr = np.asarray(img)
+    avatars = [(100, 260), (190, 600), (100, 940)]
+    assert DouyinWorker._duplicate_avatar_indices(arr, avatars) == {0, 1, 2}
+
+
+def test_action_pick_commenter_skips_self_reply_chain(monkeypatch, tmp_path: Path):
+    """主评论与多名回复头像/昵称相同时，全部跳过不点击"""
+    import numpy as np
+    from PIL import Image, ImageDraw
+
+    img = Image.new("RGB", (908, 1674), (30, 32, 40))
+    d = ImageDraw.Draw(img)
+    avatars = [(100, 260), (190, 600), (190, 940)]
+    for ax, ay in avatars:
+        d.ellipse((ax - 40, ay - 40, ax + 40, ay + 40), fill=(200, 120, 40))
+    crop_path = tmp_path / "crop.png"
+    img.save(crop_path)
+
+    w, vlm, browser, _ = make_worker(dry_run=True)
+    monkeypatch.setattr(w, "_wait_for_comments_loaded", lambda s: s)
+    monkeypatch.setattr(w, "_disable_autoplay_if_on", lambda s: None)
+    monkeypatch.setattr(w, "_pause_video_if_playing", lambda s, **k: None)
+    monkeypatch.setattr(w, "_crop", lambda s, ratio: (str(crop_path), 2116, 0))
+    monkeypatch.setattr(w, "_detect_comment_avatars", lambda path: avatars)
+    monkeypatch.setattr(w, "_verify_state", lambda *a, **k: True)
+    vlm.recognize_numbered_avatars.side_effect = None
+    vlm.recognize_numbered_avatars.return_value = {"avatars": [
+        {"index": 1, "username": "泡泡计划"},
+        {"index": 2, "username": "泡泡计划"},
+        {"index": 3, "username": "泡泡计划"},
+    ]}
+    vlm.recognize_douyin_comments.side_effect = AssertionError("不应回退旧坐标识别")
+    clicks = []
+    w._click = lambda x, y, desc: clicks.append((x, y, desc))
+
+    w._action_pick_commenter(str(crop_path))
+
+    assert clicks == []
+    assert w._stats["duplicate_skipped"] == 3
+    assert all(d["reason"] == "同屏自评/重复用户" for d in w._decisions)
+
+

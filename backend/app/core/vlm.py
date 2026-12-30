@@ -71,7 +71,7 @@ _PROMPT_DOUYIN_NUMBERED_AVATARS = """分析这张抖音评论区截图：每个�
 只识别带编号的头像右侧紧邻的昵称与评论正文，返回JSON：
 {
   "avatars": [
-    {"index": 1, "username": "该编号头像对应的昵称", "comment_text": "评论正文"}
+    {"index": 1, "username": "该编号头像对应的昵称", "comment_text": "评论正文", "is_author": false}
   ]
 }
 要求：
@@ -79,6 +79,7 @@ _PROMPT_DOUYIN_NUMBERED_AVATARS = """分析这张抖音评论区截图：每个�
 - username 是编号头像右侧该条评论或回复的发布者昵称，忽略「作者」标签、广告与无关文字
 - 缩进回复同样带编号，按对应编号输出
 - comment_text 识别不到时留空字符串 ""
+- is_author：昵称旁有「作者」标签，或明显是本视频作者自评/自己回复自己时设为 true，否则 false
 - 不要输出任何坐标；只返回JSON，不要其他文字。"""
 
 # 在私信「消息」列表里定位指定用户的会话行（避免盲点第一行误发旧会话）

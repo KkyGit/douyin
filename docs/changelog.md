@@ -118,6 +118,8 @@
 - **[适配] 主页+消息列表并排导致私信按钮左移、15 步无进展停止**：从机实测消息列表已打开但主页按钮被压到左侧，旧代码固定按整屏右半区找「私信」按钮，反复报未找到并触发 15 步熔断。改为动态锚点：以消息搜索条左边界为并排面板锚点收缩主页可用区域，主页按钮检测与 VLM 裁剪/结果校验均限制在该动态区域；若灰块左侧紧贴同高红色「关注」按钮则识别为主页私信按钮而非搜索条；「主页+消息列表并排」判为 `dm_inbox` 复合状态，直接进入会话查找，不再重复点主页私信按钮。
   教训：布局状态变化要靠锚点与复合状态识别，不能每出现一种屏幕/布局就改一次固定比例阈值
   涉及：`core/douyin_worker.py`(_profile_area_right/_profile_top_action_bounds/_detect_profile_dm_button_arr/_has_profile_action_pair_arr/_classify_pixel_state_arr/_action_on_profile) `tests/test_douyin_worker.py`(新增 1 例，全量 123 passed)
+- **[评论] 自评/同屏同用户重复评论未去重**：截图里主评论与两条回复均为「泡泡计划」且头像一致，旧逻辑只按数据库已发送记录去重，会连续点击自己。修复：同屏头像按 12x12 缩略图比对（相同头像归组），编号映射同时统计归一化昵称重复次数并识别 VLM `is_author`；重复头像/重复昵称/作者自评全部标记跳过，记 `duplicate_skipped` 与决策日志，不点击。
+  涉及：`core/vlm.py`(_PROMPT_DOUYIN_NUMBERED_AVATARS) `core/douyin_worker.py`(_avatar_signature/_duplicate_avatar_indices/_numbered_avatar_comments/_action_pick_commenter) `tests/test_douyin_worker.py`(新增 2 例，全量 125 passed)
 
 ## v3.3.26 (2026-08-27)
 

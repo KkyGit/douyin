@@ -1925,6 +1925,37 @@ class DouyinWorker:
         return all(abs(x - y) <= tol for x, y in zip(a, b))
 
     @staticmethod
+    def _avatar_signature(arr: np.ndarray, x: int, y: int) -> np.ndarray:
+        """取头像中心区域的 12x12 缩略图，用于同屏相同头像比对。"""
+        h, w = arr.shape[:2]
+        rad = 24
+        x0, x1 = max(0, x - rad), min(w, x + rad)
+        y0, y1 = max(0, y - rad), min(h, y + rad)
+        crop = arr[y0:y1, x0:x1]
+        if crop.size == 0:
+            return np.zeros((12, 12, 3), dtype=np.float32)
+        return np.asarray(
+            Image.fromarray(crop).resize((12, 12), Image.Resampling.BILINEAR),
+            dtype=np.float32,
+        )
+
+    @classmethod
+    def _duplicate_avatar_indices(
+        cls, arr: Optional[np.ndarray], avatars: list[tuple[int, int]],
+    ) -> set[int]:
+        """像素比对同屏头像，返回重复头像（自评/同用户重复评论）的下标集合。"""
+        if arr is None or len(avatars) < 2:
+            return set()
+        sigs = [cls._avatar_signature(arr, x, y) for x, y in avatars]
+        active = [i for i, s in enumerate(sigs) if float(s.std()) > 8]
+        dup: set[int] = set()
+        for a, i in enumerate(active):
+            for j in active[a + 1:]:
+                if float(np.abs(sigs[i] - sigs[j]).mean()) <= 12:
+                    dup.update((i, j))
+        return dup
+
+    @staticmethod
     def _annotate_comment_avatars(
         crop_path: str, avatars: list[tuple[int, int]], out_path: str,
     ) -> str:
@@ -1943,9 +1974,10 @@ class DouyinWorker:
         canvas.save(out_path)
         return out_path
 
-    @staticmethod
+    @classmethod
     def _numbered_avatar_comments(
-        result: dict, avatars: list[tuple[int, int]],
+        cls, result: dict, avatars: list[tuple[int, int]],
+        crop_arr: Optional[np.ndarray] = None,
     ) -> list[dict]:
         """把 VLM 的「编号→昵称」映射转换成带确定性像素坐标的评论列表。"""
         if not isinstance(result, dict) or result.get("error") or not avatars:
@@ -1955,7 +1987,8 @@ class DouyinWorker:
             items = result.get("comments")
         if not isinstance(items, list):
             return []
-        out: list[dict] = []
+        valid: list[tuple[int, str, str, bool]] = []
+        name_counts: dict[str, int] = {}
         for c in items:
             if not isinstance(c, dict):
                 continue
@@ -1966,12 +1999,29 @@ class DouyinWorker:
             name = str(c.get("username") or "").strip()
             if not (1 <= idx <= len(avatars)) or not name:
                 continue
+            key = normalize_douyin_username(name) or name
+            name_counts[key] = name_counts.get(key, 0) + 1
+            valid.append((
+                idx, name, str(c.get("comment_text") or ""),
+                bool(c.get("is_author")),
+            ))
+        dup_avatars = cls._duplicate_avatar_indices(crop_arr, avatars)
+        out: list[dict] = []
+        for idx, name, text, is_author in valid:
             ax, ay = avatars[idx - 1]
+            key = normalize_douyin_username(name) or name
+            # 自评/同一用户在同一屏重复出现（相同头像或相同昵称）一律跳过，不点击
+            skip_self = (
+                is_author
+                or (idx - 1) in dup_avatars
+                or name_counts.get(key, 0) >= 2
+            )
             out.append({
                 "username": name,
                 "avatar_center": [int(ax), int(ay)],
-                "comment_text": str(c.get("comment_text") or ""),
+                "comment_text": text,
                 "_pixel_avatar": True,
+                "_skip_self": skip_self,
             })
         return out
 
@@ -1992,9 +2042,11 @@ class DouyinWorker:
         crop_path, ox, oy = self._crop(shot, tuple(self.crop["comment_panel"]))
 
         # 先做像素检测（约 30ms），用于配对与识别缓存 key
+        crop_arr: Optional[np.ndarray] = None
         try:
             with Image.open(crop_path) as _img:
-                crop_w, crop_h = _img.size
+                crop_arr = np.asarray(_img.convert("RGB"))
+                crop_h, crop_w = crop_arr.shape[:2]
         except Exception:
             crop_w, crop_h = 0, 0
         detected = self._detect_comment_avatars(crop_path)
@@ -2030,7 +2082,9 @@ class DouyinWorker:
                     numbered = self.vlm.recognize_numbered_avatars(
                         labeled_path, len(detected)
                     )
-                    comments = self._numbered_avatar_comments(numbered, detected)
+                    comments = self._numbered_avatar_comments(
+                        numbered, detected, crop_arr
+                    )
                     if comments:
                         logger.info("编号头像映射成功: %d 个", len(comments))
                 except Exception as e:
@@ -2052,6 +2106,7 @@ class DouyinWorker:
 
         # 编号头像映射已经使用像素圆心，直接采信，不再按容差剔除；
         # 旧坐标识别路径仍走最近邻配对兜底，不能按序号覆盖（少检一个会整列错位）。
+        dup_avatars = self._duplicate_avatar_indices(crop_arr, detected)
         paired: list[dict] = []
         for c in comments:
             cc = dict(c)
@@ -2073,10 +2128,16 @@ class DouyinWorker:
             if detected:
                 # 展开回复后会出现缩进的第二列头像，配对兼顾 x：避免同高度的缩进回复
                 # 被误配到主评论头像（少一列/错一列都会点对人）。
-                nearest = min(
-                    detected,
-                    key=lambda d: abs(d[1] - py) + 0.6 * abs(d[0] - px),
+                nearest_idx = min(
+                    range(len(detected)),
+                    key=lambda i: abs(detected[i][1] - py) + 0.6 * abs(detected[i][0] - px),
                 )
+                nearest = detected[nearest_idx]
+                if nearest_idx in dup_avatars:
+                    logger.info(
+                        "评论「%s」为同屏自评/重复头像，跳过", cc.get("username", "")
+                    )
+                    continue
                 if abs(nearest[1] - py) > tol:
                     logger.info(
                         "评论「%s」头像不在可见头像列（换算 y=%.0f，最近头像 y=%d），跳过",
@@ -2089,10 +2150,25 @@ class DouyinWorker:
             paired.append(cc)
         comments = paired
 
+        # 同屏重复昵称也视为自评/同用户重复评论，不点击
+        screen_names: dict[str, int] = {}
+        for c in comments:
+            nm = str(c.get("username", "") or "").strip()
+            key = normalize_douyin_username(nm) or nm
+            if key:
+                screen_names[key] = screen_names.get(key, 0) + 1
+
         # 候选元组：(用户名, x, y, 评论正文, 命中意向词)
         candidates: list[tuple[str, int, int, str, str]] = []
         for c in comments:
             name = str(c.get("username", "") or "").strip()
+            key = normalize_douyin_username(name) or name
+            if c.pop("_skip_self", False) or screen_names.get(key, 0) >= 2:
+                logger.info("评论「%s」为自评/同屏重复用户，跳过", name)
+                self._add_decision(name, "skipped", "同屏自评/重复用户")
+                self._bump("duplicate_skipped")
+                self._bump("total_skipped")
+                continue
             if not name or self._is_processed(name):
                 continue
             center = c.get("avatar_center")
