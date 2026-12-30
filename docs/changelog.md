@@ -139,6 +139,8 @@
 - **[脚本] macOS 双击启动辅助脚本**：新增 `start_backend_mac.command`、`start_frontend_mac.command`，供桌面「启动抖音截流服务.command」通过 `open` 各自打开独立终端常驻运行；前端固定使用 Homebrew Node，后端沿用 `.env.local`。避免 `nohup` 在同组进程回收时退出。
 - **[筛选] 视频标题 + #话题前置关键词筛选**：新增独立配置 `video_keywords` / `video_exclude_keywords` / `video_match_mode`（any/all，留空不过滤）。进入 `feed` 打开评论区前，用 VLM 整图实时识别左下角标题与 #话题（不写死坐标、不裁剪固定区域）；不符合包含/排除条件时**不打开评论区**，按当前窗口矩形滑到下一条视频。识别失败按不过滤放行避免网络卡死。配置页新增「视频标题 / 话题前置筛选」编辑区。
   涉及：`core/vlm.py`(_PROMPT_DOUYIN_VIDEO_CAPTION/recognize_video_caption) `core/douyin_worker.py`(_video_caption_match/_passes_video_caption_filter/_skip_video_by_caption/_scroll_feed_to_next_video/_run_real_iteration) `backend/config/default.yaml` `frontend/src/views/Config.vue` `frontend/src/stores/config.ts` `frontend/src/api/types.ts` `tests/test_douyin_worker.py`(新增 2 例，全量 137 passed)
+- **[视频] 无右侧评论按钮的直播/特殊视频直接跳过**：直播或横屏画面没有右侧评论操作列，旧逻辑单个灰色主页私信按钮会把直播误判成 `profile` 并乱点。修复：主页灰按钮单独判 `profile` 时必须同时存在左上角返回箭头；像素未命中且 VLM 判为 `feed/other/live` 时，若动态操作栏未检出评论气泡，则不点任何控件，直接滑到下一条视频（不影响「发布日期返回主页」流程）。
+  涉及：`core/douyin_worker.py`(_classify_pixel_state_arr/_skip_current_video/_skip_video_without_comments/_run_real_iteration) `tests/test_douyin_worker.py`(新增 1 例，全量 138 passed)
 
 ## v3.3.26 (2026-08-27)
 

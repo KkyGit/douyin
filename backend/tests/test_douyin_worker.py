@@ -3181,3 +3181,21 @@ def test_vlm_recognize_video_caption_parses(monkeypatch):
     assert data["text"] == "美国退休高知夫妇 #旅游出行 #富游中国"
 
 
+def test_video_without_comment_button_skips_directly(monkeypatch):
+    """直播/特殊视频没有右侧评论按钮时，不点评论区，直接滑到下一条"""
+    w, vlm, _browser, _ = make_worker()
+    monkeypatch.setattr(w, "_classify_pixel_state", lambda s: None)
+    monkeypatch.setattr(w, "_detect_feed_comment_icon", lambda s: None)
+    vlm.detect_douyin_state.side_effect = None
+    vlm.detect_douyin_state.return_value = {"state": "feed", "username": ""}
+    open_calls, scroll_calls = [], []
+    w._action_open_comments = lambda s: open_calls.append(s)
+    w._scroll_feed_to_next_video = lambda: scroll_calls.append(1)
+
+    w._run_real_iteration(1)
+
+    assert open_calls == []
+    assert scroll_calls == [1]
+    assert w._stats["intent_skipped"] == 1
+
+

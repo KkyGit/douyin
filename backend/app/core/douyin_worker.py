@@ -641,18 +641,26 @@ class DouyinWorker:
         logger.info("视频标题/话题筛选: text=%s, ok=%s, reason=%s", text[:120], ok, reason)
         return ok, reason
 
-    def _skip_video_by_caption(self, reason: str) -> None:
-        """视频关键词不符：不打开评论区，直接滑到下一个视频。"""
+    def _skip_current_video(self, reason: str, tag: str = "<视频筛选>") -> None:
+        """不打开评论区，直接滑到下一条视频。"""
         self._bump("intent_skipped")
         self._bump("total_skipped")
-        self._set_step(f"视频标题/话题未通过（{reason}），滑到下一条视频...")
-        logger.info("视频标题/话题筛选跳过，不打开评论区: %s", reason)
-        self._add_decision("<视频标题筛选>", "skipped", reason)
+        self._set_step(f"{tag}未通过（{reason}），滑到下一条视频...")
+        logger.info("%s跳过，不打开评论区: %s", tag, reason)
+        self._add_decision(tag, "skipped", reason)
         self._note_no_progress()
         self._scroll_feed_to_next_video()
         self._video_index += 1
         self._video_processed_count = 0
         self._comments_cache = None
+
+    def _skip_video_by_caption(self, reason: str) -> None:
+        """视频标题/#话题关键词不符：不打开评论区。"""
+        self._skip_current_video(reason, "<视频标题筛选>")
+
+    def _skip_video_without_comments(self, reason: str = "未检出右侧评论按钮") -> None:
+        """直播/横屏/特殊视频没有评论入口：不打开评论区，直接下一个。"""
+        self._skip_current_video(reason, "<视频无评论入口>")
 
     @staticmethod
     def _parse_profile_count(value: Any) -> Optional[int]:
@@ -1550,6 +1558,12 @@ class DouyinWorker:
             state = str(state_result.get("state", S_OTHER)).lower()
             username = str(state_result.get("username", "") or "").strip()
             logger.info("[dy-%d] 当前状态: %s, username=%s", iteration, state, username)
+            # 直播/横屏/特殊视频没有右侧评论按钮：不点任何控件，直接下一个视频
+            if (not self._feed_back_to_profile
+                    and state in ("feed", S_OTHER, "live")
+                    and self._detect_feed_comment_icon(shot) is None):
+                self._skip_video_without_comments(f"状态={state}，未检出右侧评论按钮")
+                return
         self._last_state = state
         # 页面-动作契约：主分发只允许执行本状态对应的动作
         allowed_action = PAGE_ACTION_CONTRACT.get(state, "recover_only")
@@ -3006,10 +3020,16 @@ class DouyinWorker:
             return S_PROFILE
         if split_inbox:
             return S_DM_INBOX
+        # 单个灰色按钮可能是直播/游戏画面元素，必须与主页左上角返回箭头共存才判 profile
+        has_profile_back = self._is_profile_back_pos(
+            self._detect_profile_back_arr(arr), w, h
+        )
         pdm = self._detect_profile_dm_button_arr(arr)
-        if pdm is not None and pdm[0] >= int(self._profile_area_right(arr) * 0.55):
+        if (pdm is not None
+                and pdm[0] >= int(self._profile_area_right(arr) * 0.55)
+                and has_profile_back):
             return S_PROFILE
-        if self._is_profile_back_pos(self._detect_profile_back_arr(arr), w, h):
+        if has_profile_back:
             return S_PROFILE
         # 评论 tab 红线/暗面板未命中时，若成列头像 + 展开链接/底部输入条同时存在，
         # 直接判定 comments，避免无谓回退远端 VLM 造成从机长时间不动。
