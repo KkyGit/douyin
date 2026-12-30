@@ -2925,3 +2925,45 @@ def test_action_pick_commenter_skips_self_reply_chain(monkeypatch, tmp_path: Pat
     assert all(d["reason"] == "同屏自评/重复用户" for d in w._decisions)
 
 
+def test_config_api_roundtrip_for_intent_and_profile_filters(monkeypatch):
+    """后台保存意向/排除关键词与主页筛选开关后，GET 与 Worker 读取一致"""
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+
+    cfg = {
+        "douyin": {
+            "intent_keywords": ["想学", "怎么"],
+            "exclude_intent_keywords": ["广告"],
+            "intent_match_mode": "any",
+            "profile_filter": {
+                "works_enabled": True, "works_min": 20,
+                "followers_enabled": True, "followers_min": 100,
+                "video_date_enabled": True, "video_date_min": "2026-01-01",
+            },
+        }
+    }
+    store: dict = {}
+
+    def fake_save(data: dict) -> Path:
+        store.clear()
+        store.update(data)
+        return Path("/tmp/default.yaml")
+
+    monkeypatch.setattr("app.api.config.load_default_config", lambda: dict(store))
+    monkeypatch.setattr("app.api.config.save_default_config", fake_save)
+    monkeypatch.setattr("app.services.config_service.load_default_config", lambda: dict(store))
+
+    client = TestClient(app)
+    assert client.put("/api/config", json={"app": {}}).status_code == 422
+    assert client.put("/api/config", json=cfg).status_code == 200
+    assert client.get("/api/config").json() == cfg
+
+    w = DouyinWorker(vlm=MagicMock(), browser=MagicMock(), dry_run=True)
+    assert w.intent_keywords == ["想学", "怎么"]
+    assert w.exclude_intent_keywords == ["广告"]
+    assert w.profile_filter["works_enabled"] is True
+    assert w.profile_filter["followers_min"] == 100
+    assert w.profile_filter["video_date_enabled"] is True
+
+
