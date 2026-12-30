@@ -171,6 +171,12 @@ async function handleQuickStart() {
   showStartConfirm.value = true
 }
 
+async function startFromCurrentVideo() {
+  // 仅本次任务置空关键词，不改后台默认配置；跳过检索，直接从当前视频点评论开始
+  keywordOverride.value = ''
+  await handleQuickStart()
+}
+
 async function handleStartConfirm() {
   if (!accountStore.account) {
     ElMessage.warning('请先在右上角填写当前账号后再启动')
@@ -441,6 +447,16 @@ onMounted(() => {
                 @click="handleQuickStart"
               >
                 一键启动私信
+              </el-button>
+              <el-button
+                type="primary"
+                size="large"
+                :icon="VideoPlay"
+                title="跳过关键词搜索，直接从当前视频详情页打开评论区"
+                :disabled="taskStore.isRunning || taskStore.starting"
+                @click="startFromCurrentVideo"
+              >
+                从当前视频开始
               </el-button>
               <el-button
                 type="danger"
