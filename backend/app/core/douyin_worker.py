@@ -314,6 +314,8 @@ class DouyinWorker:
         self._comments_cache: Optional[tuple[list[int], list[dict]]] = None
         # 上一次点击的展开链接（头像列特征, 全图 y）：点击后画面不变则不再重复点击
         self._last_expand: Optional[tuple[tuple[int, ...], int]] = None
+        # 同屏点击无效过的展开链接 y：按头像列分组，避免假链接反复抢占 links[0]
+        self._failed_expand_ys: dict[tuple[int, ...], set[int]] = {}
         # 点过头像返回评论区后，下一轮先展开一条折叠回复再挑下一个头像
         self._expand_before_next_avatar = False
         # 消息列表连续定位不到目标会话的次数（达到阈值则放弃该用户，避免卡死）
@@ -1533,6 +1535,7 @@ class DouyinWorker:
         self._pending_user = ""
         self._comments_cache = None
         self._last_expand = None
+        self._failed_expand_ys.clear()
         self._expand_before_next_avatar = False
         self._clear_pending_context()
 
@@ -3487,7 +3490,8 @@ class DouyinWorker:
                 ry0, ry1 = max(0, ly - 16), min(h, ly + 17)
                 reg = mask[ry0:ry1, rx0:rx1]
                 ys2, xs2 = np.nonzero(reg)
-                if len(ys2) < 200 or (int(ys2.max()) - int(ys2.min())) < 10:
+                if (len(ys2) < 200
+                        or not 10 <= (int(ys2.max()) - int(ys2.min())) <= 36):
                     continue
                 cx = rx0 + (int(xs2.min()) + int(xs2.max())) // 2
                 cy = ry0 + (int(ys2.min()) + int(ys2.max())) // 2
@@ -3508,6 +3512,26 @@ class DouyinWorker:
         for p in links:
             if not deduped or p[1] - deduped[-1][1] >= 20:
                 deduped.append(p)
+        # 真实「展开N条回复」在同一评论面板里通常垂直对齐成同一列；
+        # 操作行/时间行的孤立灰字偶发误检 x 会偏移。存在 ≥2 个同列链接时，
+        # 丢弃偏离该列 25px 以上的孤立候选，避免假链接抢占 links[0]。
+        cols: list[list[tuple[int, int]]] = []
+        for p in deduped:
+            for col in cols:
+                if abs(p[0] - sum(q[0] for q in col) / len(col)) <= 25:
+                    col.append(p)
+                    break
+            else:
+                cols.append([p])
+        strong = [c for c in cols if len(c) >= 2]
+        if strong:
+            best = max(strong, key=len)
+            filtered = [
+                p for p in deduped
+                if abs(p[0] - sum(q[0] for q in best) / len(best)) <= 25
+            ]
+            if filtered:
+                return filtered
         return deduped
 
     def _try_expand_replies(
@@ -3524,15 +3548,28 @@ class DouyinWorker:
         if self.dry_run or self.vlm.mode == "disabled":
             return False
         # 像素定位优先：VLM 找展开链接时 y 容易漂到头像上，误点会直接进主页
+        key = tuple(avatars_key)
+        # 同屏上一次点击后画面未变（头像列相同）说明该候选无效，先记入失败列表，
+        # 无论本轮走像素检测还是 VLM 兜底，都不再重复点同一位置。
+        if self._last_expand is not None and self._last_expand[0] == key:
+            self._failed_expand_ys.setdefault(key, set()).add(self._last_expand[1])
+        failed = self._failed_expand_ys.get(key, set())
         cx = cy = None
         try:
             with Image.open(crop_path) as img:
                 arr = np.asarray(img.convert("RGB"))
             avatars = self._detect_comment_avatars_arr(arr)
             links = self._detect_comment_expand_links_arr(arr, avatars)
-            if links:
-                cx, cy = links[0][0] + ox, links[0][1] + oy
-                logger.info("像素检测到 %d 个展开回复链接，点击第一个: (%d,%d)", len(links), cx, cy)
+            pending = [
+                p for p in links
+                if all(abs(p[1] + oy - fy) > 25 for fy in failed)
+            ]
+            if pending:
+                cx, cy = pending[0][0] + ox, pending[0][1] + oy
+                logger.info(
+                    "像素检测到 %d 个展开链接（跳过 %d 个已失效），点击: (%d,%d)",
+                    len(links), len(links) - len(pending), cx, cy,
+                )
         except Exception as e:
             logger.warning("展开链接像素检测失败: %s", e)
         if cx is None:
@@ -3563,15 +3600,12 @@ class DouyinWorker:
                     return False
             except Exception:
                 pass
-        if (
-            self._last_expand is not None
-            and self._last_expand[0] == tuple(avatars_key)
-            and abs(cy - self._last_expand[1]) <= 25
-        ):
-            logger.info("展开链接点击后画面未变化，停止展开并滚动")
+        failed = self._failed_expand_ys.get(key, set())
+        if any(abs(cy - fy) <= 25 for fy in failed):
+            logger.info("展开链接 (%d,%d) 已判定无效，停止尝试", cx, cy)
             return False
 
-        self._last_expand = (tuple(avatars_key), cy)
+        self._last_expand = (key, cy)
         self._set_step("评论区：展开折叠的回复...")
         x, y = self.browser.douyin_screenshot_to_screen(cx, cy)
         self._click(x, y, "展开评论回复")
@@ -3582,6 +3616,7 @@ class DouyinWorker:
 
     def _scroll_comments(self) -> None:
         self._last_expand = None
+        self._failed_expand_ys.clear()
         rect = self.browser.get_douyin_window_rect()
         if rect:
             cx = rect[2] - int((rect[2] - rect[0]) * 0.15)

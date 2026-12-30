@@ -112,6 +112,9 @@
 - **[评论] 展开回复后 VLM 头像坐标漂移导致漏点**：旧逻辑把 VLM 的 `avatar_center` 与像素头像列做最近邻配对，偏差超过 `max(90,0.12h)` 就跳过；从机实测展开后 VLM 仍返回偏上坐标，「He越越/辰辰」偏差 223~456px 被漏点。修复：改为「像素定坐标 + 编号认名」——像素检测头像后在右上角画红色编号，VLM 只返回 `编号→昵称`，程序按对应像素圆心点击，不再对编号结果做容差过滤；编号识别失败时回退旧坐标识别。
   教训：坐标以像素检测为准，VLM 只做语义认名，避免用不可靠坐标反过来筛选确定性坐标
   涉及：`core/vlm.py`(_PROMPT_DOUYIN_NUMBERED_AVATARS/recognize_numbered_avatars) `core/douyin_worker.py`(_annotate_comment_avatars/_numbered_avatar_comments/_action_pick_commenter) `tests/test_douyin_worker.py`(新增 3 例，全量 120 passed)
+- **[评论] 假展开链接抢占 links[0] 导致真链接永远排不到**：从机实测 `_detect_comment_expand_links_arr` 检出 `(2470,529)` 假链接（上一条回复操作行灰字）与 `(2443,1023)/(2443,1316)` 两个真链接；旧 `_try_expand_replies` 固定点 `links[0]`，点完无变化就结束展开并滚动，真链接永远没机会。修复：文字区域高度限制 10~36px，并按 X 列聚类，存在 ≥2 个同列链接时剔除偏离 >25px 的孤立候选；同屏点击无效的链接按头像列记入 `_failed_expand_ys`，后续轮跳过并继续尝试同屏下一个候选，滚动/误点纠正时清空。
+  教训：确定性像素候选必须允许「失败后试下一个」，不能让一个误检点死锁整屏展开
+  涉及：`core/douyin_worker.py`(_detect_comment_expand_links_arr/_try_expand_replies/_scroll_comments) `tests/test_douyin_worker.py`(新增 2 例，全量 122 passed)
 
 ## v3.3.26 (2026-08-27)
 

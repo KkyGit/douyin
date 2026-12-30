@@ -2795,3 +2795,49 @@ def test_action_pick_commenter_uses_numbered_pixel_centers(monkeypatch, tmp_path
     assert vlm.recognize_douyin_comments.call_count == 0
 
 
+def test_expand_links_drop_isolated_false_positive_column(monkeypatch):
+    """同屏出现 2 个同列真实展开链接时，剔除偏离该列的孤立假链接"""
+    import numpy as np
+
+    crop = np.full((1674, 908, 3), 24, dtype=np.uint8)
+    for y in (542, 864):
+        crop[y:y + 3, 308:365] = 120
+        crop[y - 12:y + 13, 385:560] = 150
+    # 操作行假链接：x 偏离真实展开列 20px 以上
+    crop[320:323, 355:412] = 120
+    crop[308:333, 430:620] = 150
+
+    links = DouyinWorker._detect_comment_expand_links_arr(None, crop)
+    assert len(links) == 2
+    assert [y for _x, y in links] == [542, 864]
+
+
+def test_try_expand_replies_tries_next_candidate_after_no_change(monkeypatch, tmp_path: Path):
+    """首个假链接点击无效后，继续尝试同屏下一个真实展开链接而非直接滚动"""
+    import numpy as np
+    from PIL import Image
+
+    crop = np.full((1674, 908, 3), 24, dtype=np.uint8)
+    for y in (500, 800):
+        crop[y:y + 3, 308:365] = 120
+        crop[y - 12:y + 13, 385:560] = 150
+    crop_path = tmp_path / "crop.png"
+    Image.fromarray(crop).save(crop_path)
+
+    w, _vlm, browser, _ = make_worker()
+    monkeypatch.setattr(w, "_wait", lambda _key: None)
+    monkeypatch.setattr(
+        browser, "douyin_screenshot_to_screen", lambda x, y: (x + 2116, y)
+    )
+    clicks = []
+    w._click = lambda x, y, desc: clicks.append((x, y, desc))
+
+    assert w._try_expand_replies("/tmp/dy.png", [100, 200], str(crop_path), 2116, 0,
+                                 allow_vlm_fallback=False) is True
+    assert w._try_expand_replies("/tmp/dy.png", [100, 200], str(crop_path), 2116, 0,
+                                 allow_vlm_fallback=False) is True
+    assert w._try_expand_replies("/tmp/dy.png", [100, 200], str(crop_path), 2116, 0,
+                                 allow_vlm_fallback=False) is False
+    assert [y for _x, y, _d in clicks] == [500, 800]
+
+
