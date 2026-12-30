@@ -1661,6 +1661,33 @@ class DouyinWorker:
 
     # ----------------- 各状态动作 -----------------
 
+    @staticmethod
+    def _detect_feed_action_column(arr: np.ndarray) -> Optional[int]:
+        """动态定位右侧竖排操作列（头像/点赞/评论/收藏/分享/听抖音）。
+
+        按右侧宽区域内成列亮色图标的 x 聚类取主列，避免面板并排或新图标
+        出现时操作列左移导致仍按最右 0.95~0.99w 搜索而漏检。
+        """
+        h, w = arr.shape[:2]
+        roi = (int(w * 0.65), int(h * 0.25), int(w * 0.99), int(h * 0.88))
+        comps = DouyinWorker._bright_clusters_arr(arr, roi, thr=190)
+        cands = [
+            c for c in comps
+            if 80 <= c[0] <= 1200
+            and 0.008 * w <= (c[3] - c[1]) <= 0.030 * w
+            and 0.008 * w <= (c[4] - c[2]) <= 0.030 * w
+        ]
+        buckets: dict[int, list[tuple]] = {}
+        for c in cands:
+            key = int(round(c[5] / 30) * 30)
+            buckets.setdefault(key, []).append(c)
+        if not buckets:
+            return None
+        best_key, best_items = max(buckets.items(), key=lambda kv: len(kv[1]))
+        if len(best_items) < 3:
+            return None
+        return int(sum(c[5] for c in best_items) / len(best_items))
+
     def _detect_feed_comment_icon_arr(self, arr: np.ndarray) -> Optional[tuple[int, int]]:
         """确定性检测视频页右侧竖排白色图标中的评论气泡（爱心与收藏之间）。
 
@@ -1668,7 +1695,14 @@ class DouyinWorker:
         旧版简化图标没有孔洞时，才按竖排顺序兜底，避免新增「听抖音」后错点收藏。
         """
         h, w = arr.shape[:2]
-        roi = (int(w * 0.95), int(h * 0.35), int(w * 0.99), int(h * 0.85))
+        col_x = self._detect_feed_action_column(arr)
+        if col_x is not None:
+            roi = (
+                max(0, col_x - int(w * 0.045)), int(h * 0.32),
+                min(w, col_x + int(w * 0.045)), int(h * 0.88),
+            )
+        else:
+            roi = (int(w * 0.90), int(h * 0.35), int(w * 0.99), int(h * 0.85))
         comps = self._bright_clusters_arr(arr, roi, thr=190)
         cands = [
             c for c in comps
@@ -1855,10 +1889,22 @@ class DouyinWorker:
         if detected:
             sx, sy = detected
         else:
+            try:
+                with Image.open(shot) as img:
+                    _arr = np.asarray(img.convert("RGB"))
+                _h, _w = _arr.shape[:2]
+                _col = self._detect_feed_action_column(_arr)
+                crop_ratio = (
+                    (max(0.0, (_col - int(_w * 0.06)) / _w), 0.30,
+                     min(1.0, (_col + int(_w * 0.06)) / _w), 0.88)
+                    if _col is not None else tuple(self.crop["feed_actions"])
+                )
+            except Exception:
+                crop_ratio = tuple(self.crop["feed_actions"])
             loc = self.vlm.find_douyin_element(
                 shot,
                 "右侧操作栏里爱心点赞图标正下方的圆角对话气泡评论图标（气泡下方有评论数字；不是头像、不是爱心、不是星星）",
-                crop_ratio=tuple(self.crop["feed_actions"]),
+                crop_ratio=crop_ratio,
             )
             if not loc.get("found") or not loc.get("center"):
                 # 不盲点固定比例：各页面右侧图标排布不同，识别不到就等下一轮重新识别
@@ -1955,7 +2001,7 @@ class DouyinWorker:
             try:
                 with Image.open(path) as img:
                     arr = np.asarray(img.convert("RGB"))
-                crop = arr[:, int(arr.shape[1] * float(self.crop["comment_panel"][0])):]
+                crop = self._panel_arr(arr, "comment_panel")
                 return bool(self._detect_comment_avatars_arr(crop))
             except Exception:
                 return False
@@ -2115,7 +2161,7 @@ class DouyinWorker:
         # 从主页返回评论区后抖音可能自动恢复播放，识别评论前再确认一次暂停/关连播
         self._disable_autoplay_if_on(shot)
         self._pause_video_if_playing(shot, allow_vlm_fallback=False)
-        crop_path, ox, oy = self._crop(shot, tuple(self.crop["comment_panel"]))
+        crop_path, ox, oy = self._crop_right_panel(shot, "comment_panel")
 
         # 先做像素检测（约 30ms），用于配对与识别缓存 key
         crop_arr: Optional[np.ndarray] = None
@@ -2752,8 +2798,9 @@ class DouyinWorker:
     ) -> Optional[tuple[int, int, int, int]]:
         """检测「消息」会话列表顶部灰色搜索条，返回 (minx, miny, maxx, maxy)。"""
         h, w = arr.shape[:2]
-        x0, x1 = int(w * 0.76), w
-        y0, y1 = int(h * 0.09), int(h * 0.28)
+        # 不假定消息面板固定在最右 24%：在右半区按灰色长条形状动态定位
+        x0, x1 = int(w * 0.50), w
+        y0, y1 = int(h * 0.06), int(h * 0.35)
         step = 2
         if y1 <= y0 or x1 <= x0:
             return None
@@ -2995,7 +3042,7 @@ class DouyinWorker:
             return S_PROFILE
         # 评论 tab 红线/暗面板未命中时，若成列头像 + 展开链接/底部输入条同时存在，
         # 直接判定 comments，避免无谓回退远端 VLM 造成从机长时间不动。
-        crop = arr[:, int(w * float(self.crop["comment_panel"][0])):]
+        crop = self._panel_arr(arr, "comment_panel")
         avatars = self._detect_comment_avatars_arr(crop)
         if len(avatars) >= 2:
             links = self._detect_comment_expand_links_arr(crop, avatars)
@@ -3013,7 +3060,7 @@ class DouyinWorker:
         if self._has_comments_tab(arr):
             return True
         h, w = arr.shape[:2]
-        crop = arr[:, int(w * float(self.crop["comment_panel"][0])):]
+        crop = self._panel_arr(arr, "comment_panel")
         return len(self._detect_comment_avatars_arr(crop)) >= 2
 
     def _classify_pixel_state(self, shot: str) -> Optional[str]:
@@ -3219,6 +3266,7 @@ class DouyinWorker:
 
         # 1. 定位输入框与发送按钮：优先像素检测，失败回退 VLM
         input_pt, send_pt = self._detect_dm_input_send(shot)
+        dm_ratio = self._shot_panel_ratio(shot, "dm_panel")
         if input_pt is None:
             # 新会话：点「私信」后打开的是「消息」会话列表面板。该列表异步加载，
             # 目标用户约 1s 后才刷新到第一行——必须等它出现再点，否则会误点上一次的
@@ -3372,7 +3420,7 @@ class DouyinWorker:
                 return
             inp = self.vlm.find_douyin_element(
                 shot, "私信面板底部的发送消息输入框",
-                crop_ratio=tuple(self.crop["dm_panel"]),
+                crop_ratio=dm_ratio,
             )
             if not inp.get("found") or not inp.get("center"):
                 logger.warning("未找到私信输入框")
@@ -3382,7 +3430,7 @@ class DouyinWorker:
         if send_pt is None:
             send = self.vlm.find_douyin_element(
                 shot, "私信输入框右侧的发送按钮（向上箭头图标）",
-                crop_ratio=tuple(self.crop["dm_panel"]),
+                crop_ratio=dm_ratio,
             )
             if send.get("found") and send.get("center"):
                 send_pt = (int(send["center"][0]), int(send["center"][1]))
@@ -3640,6 +3688,66 @@ class DouyinWorker:
                 return False
             time.sleep(0.04)
 
+    def _right_panel_left_x(self, arr: np.ndarray) -> Optional[int]:
+        """动态定位右侧评论/私信面板左边界：优先消息搜索条锚点，其次暗面板亮度跃降。"""
+        h, w = arr.shape[:2]
+        bar = self._detect_dm_inbox_bar_arr(arr)
+        if bar is not None:
+            return max(int(w * 0.40), bar[0] - int(w * 0.02))
+        from scipy import ndimage
+
+        col_mean = arr[int(h * 0.08):int(h * 0.88)].astype(np.float32).mean(axis=(0, 2))
+        win = max(4, int(w * 0.005))
+        sm = ndimage.uniform_filter1d(col_mean, size=win)
+        drop = sm[:-win] - sm[win:]
+        lo, hi = int(w * 0.40), int(w * 0.90)
+        if hi <= lo or drop.size <= hi:
+            return None
+        idx = lo + int(np.argmax(drop[lo:hi]))
+        if float(drop[idx]) >= 15:
+            return idx + win // 2
+        return None
+
+    def _panel_crop_ratio(
+        self, arr: np.ndarray, key: str = "comment_panel",
+    ) -> tuple[float, float, float, float]:
+        """返回评论/私信面板的动态裁剪比例；找不到明确边界才用默认比例兜底。"""
+        h, w = arr.shape[:2]
+        left_x = self._right_panel_left_x(arr)
+        if left_x is not None and left_x < int(w * 0.85):
+            return (left_x / w, 0.0, 1.0, 1.0)
+        return tuple(self.crop[key])
+
+    def _panel_arr(
+        self, arr: np.ndarray, key: str = "comment_panel",
+    ) -> np.ndarray:
+        """按动态面板左边界裁剪 numpy 图像。"""
+        left = int(arr.shape[1] * self._panel_crop_ratio(arr, key)[0])
+        return arr[:, left:]
+
+    def _shot_panel_ratio(
+        self, shot: str, key: str = "comment_panel",
+    ) -> tuple[float, float, float, float]:
+        """从截图路径计算动态面板裁剪比例，异常时回退默认比例。"""
+        try:
+            with Image.open(shot) as img:
+                arr = np.asarray(img.convert("RGB"))
+            return self._panel_crop_ratio(arr, key)
+        except Exception:
+            return tuple(self.crop[key])
+
+    def _crop_right_panel(
+        self, screenshot: str, key: str = "comment_panel",
+    ) -> tuple[str, int, int]:
+        """按动态面板左边界裁剪评论/私信区域，返回 (路径, x偏移, y偏移)。"""
+        try:
+            with Image.open(screenshot) as img:
+                arr = np.asarray(img.convert("RGB"))
+            ratio = self._panel_crop_ratio(arr, key)
+        except Exception:
+            ratio = tuple(self.crop[key])
+        return self._crop(screenshot, ratio)
+
     def _crop(self, screenshot: str, ratio: tuple[float, float, float, float]) -> tuple[str, int, int]:
         """裁剪截图区域，返回 (裁剪图路径, x偏移, y偏移)"""
         from PIL import Image
@@ -3859,7 +3967,7 @@ class DouyinWorker:
                 return False
             loc = self.vlm.find_douyin_element(
                 shot, _EXPAND_REPLY_DESC,
-                crop_ratio=tuple(self.crop["comment_panel"]),
+                crop_ratio=self._shot_panel_ratio(shot, "comment_panel"),
             )
             if not loc.get("found") or not loc.get("center"):
                 return False

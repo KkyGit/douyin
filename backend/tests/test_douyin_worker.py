@@ -3131,3 +3131,38 @@ def test_pending_avatar_fallback_for_symbol_nickname(monkeypatch, tmp_path: Path
     assert w._verify_dm_recipient(str(diff_path), "✨✨广、深话事人") == (False, "✨✨✨✨")
 
 
+def test_dynamic_panel_left_boundary():
+    """右侧面板左移时，动态裁剪比例跟随暗面板边界而非固定 0.70w"""
+    import numpy as np
+
+    arr = np.full((1674, 3024, 3), (120, 110, 100), dtype=np.uint8)
+    arr[:, 1875:] = (30, 32, 40)  # 暗面板从 0.62w 开始
+    w, *_ = make_worker()
+    ratio = w._panel_crop_ratio(arr, "comment_panel")
+    assert 0.60 <= ratio[0] <= 0.64
+    assert w._panel_arr(arr, "comment_panel").shape[1] == 3024 - int(3024 * ratio[0])
+
+    bar = np.full((1674, 3024, 3), (30, 32, 40), dtype=np.uint8)
+    bar[160:220, 1650:2100] = (70, 71, 80)  # 消息搜索条从 0.55w 开始
+    assert 0.52 <= w._right_panel_left_x(bar) / 3024 <= 0.55
+
+
+def test_dynamic_feed_action_column_shifted_left():
+    """操作栏随面板并排左移时，按图标列动态定位并识别评论气泡"""
+    import numpy as np
+    from PIL import Image, ImageDraw
+
+    img = Image.new("RGB", (3024, 1674), (30, 32, 40))
+    d = ImageDraw.Draw(img)
+    for cy in (500, 700, 900, 1100, 1300):
+        d.rectangle((2170, cy - 30, 2230, cy + 30), fill=(240, 240, 240))
+    # 评论气泡内 3 个圆点
+    for cx in (2185, 2200, 2215):
+        d.ellipse((cx - 5, 895, cx + 5, 905), fill=(30, 32, 40))
+    arr = np.asarray(img)
+    w, *_ = make_worker()
+    col = w._detect_feed_action_column(arr)
+    assert col is not None and abs(col - 2200) <= 20
+    assert w._detect_feed_comment_icon_arr(arr) == (2200, 900)
+
+
