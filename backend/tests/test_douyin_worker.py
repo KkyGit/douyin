@@ -1384,7 +1384,7 @@ def _save_tmp_arr(arr, name: str = "grid") -> str:
 
 
 def test_search_and_open_video_retries_when_still_on_grid(monkeypatch):
-    """像素定位点开第一个视频后若仍停在搜索结果页，则重新识别并重试一次"""
+    """首张候选卡点击无效后，排除该卡并重试下一张候选卡"""
     import numpy as np
 
     w, vlm, browser, _ = make_worker()
@@ -1415,9 +1415,9 @@ def test_search_and_open_video_retries_when_still_on_grid(monkeypatch):
     clicks = [c for c in w.action.click.call_args_list
               if c.kwargs.get("description") == "点击搜索结果第一个视频"]
     assert len(clicks) == 2
-    # 点击位置是封面中心，而非 VLM 先前给出的边缘坐标
+    # 第一次点击首张封面中心；无效后排除该卡，改点下一张候选卡片中心
     assert clicks[0].args == (160, 259)
-    assert clicks[1].args == (200, 250)
+    assert clicks[1].args == (470, 259)
 
 
 def test_has_comments_tab_both_layouts():
@@ -3014,5 +3014,75 @@ def test_vlm_find_search_first_video_accepts_tall_first_card(monkeypatch, tmp_pa
         lambda s, desc, crop_ratio=None: {"found": True, "center": [539, 916]},
     )
     assert w._vlm_find_search_first_video(str(shot)) == (539, 916)
+
+
+def _make_wide_search_arr():
+    import numpy as np
+
+    arr = np.full((1674, 3024, 3), (22, 24, 31), dtype=np.uint8)
+    arr[:5, :5] = 0
+    arr[370:1078, 68:572] = (160, 140, 120)     # 第一张
+    arr[370:1078, 656:1192] = (140, 120, 100)   # 第二张
+    arr[370:1078, 1250:1780] = (32, 34, 44)     # 深色占位（不应成为候选）
+    arr[370:1078, 2424:2933] = (150, 130, 110)  # 右侧第五张（超过旧 35% 限制）
+    return arr
+
+
+def test_detect_search_cards_arr_and_annotate(tmp_path: Path):
+    """动态检测全部候选卡片，不受列数或前 35% 限制，并可画红色编号"""
+    from PIL import Image
+
+    arr = _make_wide_search_arr()
+    w, *_ = make_worker()
+    cards = w._detect_search_cards_arr(arr)
+    centers = [(l + r) // 2 for l, r, _t, _b in cards]
+    assert len(cards) >= 3
+    assert any(abs(cx - 320) <= 30 for cx in centers)
+    assert any(cx > arr.shape[1] * 0.35 for cx in centers)
+
+    shot = tmp_path / "search.png"
+    Image.fromarray(arr).save(shot)
+    labeled = w._annotate_search_cards(str(shot), cards, str(tmp_path / "labeled.png"))
+    with Image.open(labeled) as img:
+        lx, _rx, top, _bottom = cards[0]
+        assert img.getpixel((lx + 26, top + 26))[:2] == (220, 40)
+
+
+def test_vlm_recognize_numbered_search_card_parses(monkeypatch):
+    """编号卡片 VLM 只接受有效编号，越界视为未选中"""
+    from app.core.vlm import VLMEngine
+
+    engine = object.__new__(VLMEngine)
+    engine.mode = "remote"
+    monkeypatch.setattr(engine, "_call_with_retry", lambda *a, **k: {"index": "2"})
+    assert engine.recognize_numbered_search_card("/tmp/labeled.png", 3)["index"] == 2
+    monkeypatch.setattr(engine, "_call_with_retry", lambda *a, **k: {"index": 9})
+    assert engine.recognize_numbered_search_card("/tmp/labeled.png", 3)["index"] == 0
+
+
+def test_locate_first_search_video_uses_numbered_vlm(tmp_path: Path, monkeypatch):
+    """VLM 指定第 2 张卡片时点击其像素中心；重试排除失效候选"""
+    from PIL import Image
+
+    arr = _make_wide_search_arr()
+    w, vlm, _browser, _ = make_worker()
+    cards = w._detect_search_cards_arr(arr)
+    shot = tmp_path / "search.png"
+    Image.fromarray(arr).save(shot)
+    monkeypatch.setattr(
+        vlm, "recognize_numbered_search_card",
+        lambda path, count: {"index": 2},
+    )
+
+    pos = w._locate_first_search_video(str(shot))
+    assert pos == ((cards[1][0] + cards[1][1]) // 2, (cards[1][2] + cards[1][3]) // 2)
+
+    pos2 = w._locate_first_search_video(str(shot), exclude=pos)
+    remaining = [
+        ((l + r) // 2, (t + b) // 2)
+        for l, r, t, b in cards
+        if ((l + r) // 2, (t + b) // 2) != pos
+    ]
+    assert pos2 != pos and pos2 in remaining
 
 

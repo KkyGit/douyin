@@ -124,6 +124,8 @@
   涉及：`core/douyin_worker.py`(_panel_name_matches_target/_verify_dm_recipient/_action_send_dm) `tests/test_douyin_worker.py`(更新/新增 3 例，全量 127 passed)
 - **[搜索] 大屏多列搜索结果误点后面卡片、首视频迟迟打不开**：旧 `_detect_search_first_video_arr` 用左上角 5x5 估背景，窗口圆角黑边 `[0,0,0]` 让深色占位卡也被当成封面，实测返回第三张卡 `(1436,644)`；VLM 兜底裁剪仅到 0.50h，又把第一张高卡片中心 `(539,916)` 判为越界。修复：改用左侧 1.5% 深色留白作为背景锚点，只接受横坐标 ≤0.35w 的最左连续块；VLM 左侧裁剪扩大到 `(0.0,0.10,0.40,0.72)`。大屏真实截图现命中第一张封面 `(317,644)`。
   涉及：`core/douyin_worker.py`(_detect_search_first_video_arr/_vlm_find_search_first_video) `tests/test_douyin_worker.py`(新增 2 例，全量 129 passed)
+- **[搜索] 编号卡片 + 动态卡片边界替代比例先验**：上一条的「左侧 1.5% 取背景、前 35% 限制首卡」仍属于布局先验，不是真正适配。改为从当前截图自适应估计页面深色背景、按第一行内容带与竖向间隙动态切出所有候选卡片矩形，画红圈编号后由 VLM 语义选出「第一行最左侧第一个真实视频」；点击坐标取该卡片像素中心，失效时排除该候选再试。VLM 兜底改为整图定位仅校验搜索页范围。大屏真实截图检出 3 张候选卡，首卡中心 `(320,724)`。
+  涉及：`core/vlm.py`(_PROMPT_DOUYIN_SEARCH_NUMBERED_CARDS/recognize_numbered_search_card) `core/douyin_worker.py`(_detect_search_cards_arr/_annotate_search_cards/_locate_first_search_video/_search_and_open_video) `tests/test_douyin_worker.py`(新增 3 例、更新 1 例，全量 132 passed)
 
 ## v3.3.26 (2026-08-27)
 

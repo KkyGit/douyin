@@ -82,6 +82,17 @@ _PROMPT_DOUYIN_NUMBERED_AVATARS = """分析这张抖音评论区截图：每个�
 - is_author：昵称旁有「作者」标签，或明显是本视频作者自评/自己回复自己时设为 true，否则 false
 - 不要输出任何坐标；只返回JSON，不要其他文字。"""
 
+# 编号搜索卡片：像素检测候选卡片矩形并标红编号，VLM 只选「第一行最左侧第一个视频」
+_PROMPT_DOUYIN_SEARCH_NUMBERED_CARDS = """分析这张抖音搜索结果截图：图中红色圆圈数字 1、2、3... 标出了候选视频卡片的编号。
+找出「第一行最左侧第一个真实视频封面」对应的红色编号，返回JSON：
+{
+  "index": 1
+}
+要求：
+- 只返回图中实际看到的编号整数；忽略未编号的搜索框、分类标签和加载占位图
+- 如果编号卡片里没有符合条件的视频封面，返回 {"index": 0}
+- 不要输出坐标或昵称，只返回JSON，不要其他文字。"""
+
 # 在私信「消息」列表里定位指定用户的会话行（避免盲点第一行误发旧会话）
 _PROMPT_DOUYIN_FIND_CONVERSATION = """分析这张抖音私信会话列表截图（只包含会话行，没有顶部搜索框），从上到下读取每条会话的昵称，找到昵称为「{target}」的那条会话，返回JSON：
 {{
@@ -259,6 +270,24 @@ class VLMEngine:
                     if item["username"]:
                         kept.append(item)
                 result["avatars"] = kept
+        return result
+
+    def recognize_numbered_search_card(
+        self, screenshot_path: str | Path, count: int,
+    ) -> dict:
+        """从带红色编号的搜索结果卡片中选择「第一行最左侧第一个视频」编号。"""
+        if self.mode == "disabled":
+            return {"index": 0, "error": "VLM disabled"}
+        result = self._call_with_retry(
+            screenshot_path, _PROMPT_DOUYIN_SEARCH_NUMBERED_CARDS,
+            max_width=COMMENTS_MAX_WIDTH,
+        )
+        if isinstance(result, dict) and "index" in result:
+            try:
+                idx = int(result["index"])
+            except (TypeError, ValueError):
+                idx = 0
+            result["index"] = idx if 1 <= idx <= count else 0
         return result
 
     def recognize_douyin_profile_info(

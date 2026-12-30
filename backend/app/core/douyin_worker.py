@@ -1147,7 +1147,7 @@ class DouyinWorker:
         if not shot:
             logger.warning("搜索结果截图失败，交回主流程")
             return
-        pos = self._detect_search_first_video(shot) or self._vlm_find_search_first_video(shot)
+        pos = self._locate_first_search_video(shot)
         if pos is None:
             logger.warning("未找到第一个搜索结果视频，交回主流程处理当前界面")
             return
@@ -1178,7 +1178,7 @@ class DouyinWorker:
             if not (nxt and self._is_search_results_grid(nxt)):
                 break
             logger.warning("点击后仍停留在搜索结果页，重新定位第一个视频（第 %d 次重试）", attempt + 1)
-            pos = self._vlm_find_search_first_video(shot) or self._detect_search_first_video(shot)
+            pos = self._locate_first_search_video(nxt or shot, exclude=(sx, sy))
             if pos is None:
                 break
         self._set_step(f"已打开关键词「{kw}」的视频，准备进入评论区")
@@ -1209,73 +1209,99 @@ class DouyinWorker:
         logger.warning("等待搜索结果超时(%.1fs)，交回主流程按当前画面处理", timeout)
         return cur
 
-    def _detect_search_first_video_arr(self, arr: np.ndarray) -> Optional[tuple[int, int]]:
-        """按像素结构识别搜索结果页第一个视频封面的中心（全图相对区域，无固定坐标）。
+    @staticmethod
+    def _detect_search_cards_arr(arr: np.ndarray) -> list[tuple[int, int, int, int]]:
+        """动态检测搜索结果第一行候选卡片矩形 (left, right, top, bottom)。
 
-        搜索结果封面是成块的彩色/明亮矩形（行均值高、行方差大），与深色页面背景、
-        分类标签、标题文字区分明显。先找第一行封面上下边界，再找该行最左侧连续
-        横向大块即第一张封面，返回其正中心，避免 VLM 落到卡片边缘或空白带。
+        不假设列数、左边距或第一张卡片在固定比例内：从当前截图自适应估计页面
+        深色背景，再按第一行的内容行带与竖向间隙切出所有候选卡片，交给 VLM
+        按编号语义选择真正的「第一行最左侧第一个视频」。
         """
         h, w = arr.shape[:2]
-        # 左上角 5x5 可能是窗口圆角黑边 [0,0,0]，会把整页都误判成封面；
-        # 用左侧 1.5% 宽的深色留白作为页面背景锚点，兼容多列大屏搜索页。
-        bg = np.median(
-            arr[int(h * 0.12):int(h * 0.60), :max(4, int(w * 0.015))].reshape(-1, 3),
-            axis=0,
-        ).astype(np.int16)
-        if bg.max() < 10:
-            bg = np.median(
-                arr[int(h * 0.06):int(h * 0.10),
-                    int(w * 0.05):int(w * 0.30)].reshape(-1, 3),
-                axis=0,
-            ).astype(np.int16)
-        y0, y1 = int(h * 0.10), int(h * 0.55)
-        x1 = int(w * 0.95)
+        y0, y1 = int(h * 0.10), int(h * 0.65)
+        x1 = int(w * 0.97)
         roi = arr[y0:y1, :x1].astype(np.int16)
-        row_mean = roi.mean(axis=(1, 2))
+        flat = roi.reshape(-1, 3)
+        bright = flat.mean(axis=1)
+        dark = flat[(bright >= 15) & (bright <= 75)]
+        bg = np.median(dark if dark.size >= 100 else flat, axis=0)
+        diff = np.abs(roi - bg).max(axis=2)
+        content = diff > 25
+        row_frac = content.mean(axis=1)
         row_std = roi.std(axis=(1, 2))
-        cover_rows = np.where((row_mean > 55) & (row_std > 18))[0]
-        if cover_rows.size == 0:
-            return None
+        good = np.where((row_frac > 0.22) & (row_std > 15))[0]
+        if good.size == 0:
+            return []
         groups: list[tuple[int, int]] = []
-        start = prev = int(cover_rows[0])
-        for r in cover_rows[1:]:
+        start = prev = int(good[0])
+        for r in good[1:]:
             r = int(r)
-            if r - prev > 3:
+            if r - prev > 4:
                 groups.append((start, prev))
                 start = r
             prev = r
         groups.append((start, prev))
-        groups = [g for g in groups if g[1] - g[0] >= int(h * 0.06)]
+        groups = [g for g in groups if g[1] - g[0] >= int(h * 0.08)]
         if not groups:
-            return None
+            return []
         ct, cb = groups[0]
-        # 用整段封面行的列占比找连续大块，避免封面里的深色画面把单行切成碎片
-        band = roi[ct:cb + 1]
-        col_frac = (np.abs(band - bg).max(axis=2) > 25).mean(axis=0)
-        mask = col_frac > 0.5
-        runs: list[tuple[int, int]] = []
+        from scipy import ndimage
+
+        col_frac = content[ct:cb + 1].mean(axis=0)
+        smooth = ndimage.uniform_filter1d(
+            col_frac.astype(float), size=max(3, int(w * 0.003))
+        )
+        mask = smooth > 0.30
+        # 合并封面内部深色画面造成的短缺口，再按足够宽度切出每张候选卡片
+        raw: list[tuple[int, int]] = []
         left: Optional[int] = None
         for x, v in enumerate(mask):
             if v and left is None:
                 left = x
             elif not v and left is not None:
-                if x - left >= int(w * 0.08):
-                    runs.append((left, x))
+                raw.append((left, x))
                 left = None
-        if left is not None and len(mask) - left >= int(w * 0.08):
-            runs.append((left, len(mask)))
-        if not runs:
+        if left is not None:
+            raw.append((left, len(mask)))
+        merged: list[tuple[int, int]] = []
+        for lx, rx in raw:
+            if merged and lx - merged[-1][1] <= int(w * 0.012):
+                merged[-1] = (merged[-1][0], rx)
+            else:
+                merged.append((lx, rx))
+        min_w = max(40, int(w * 0.08))
+        return [
+            (lx, rx, y0 + ct, y0 + cb)
+            for lx, rx in merged if rx - lx >= min_w
+        ]
+
+    @staticmethod
+    def _annotate_search_cards(
+        shot_path: str, cards: list[tuple[int, int, int, int]], out_path: str,
+    ) -> str:
+        """在每张搜索候选卡片左上角画红色编号，供 VLM 只做语义选择。"""
+        with Image.open(shot_path) as img:
+            canvas = img.convert("RGB")
+        draw = ImageDraw.Draw(canvas)
+        for idx, (lx, _rx, top, _bottom) in enumerate(cards, 1):
+            bx, by, r = lx + 26, top + 26, 20
+            draw.ellipse(
+                (bx - r, by - r, bx + r, by + r),
+                fill=(220, 40, 40), outline=(255, 255, 255), width=2,
+            )
+            text = str(idx)
+            draw.text((bx - 6 * len(text), by - 9), text, fill=(255, 255, 255))
+        canvas.save(out_path)
+        return out_path
+
+    @staticmethod
+    def _detect_search_first_video_arr(arr: np.ndarray) -> Optional[tuple[int, int]]:
+        """本地兜底：返回动态检测到的最左侧候选卡片中心。"""
+        cards = DouyinWorker._detect_search_cards_arr(arr)
+        if not cards:
             return None
-        lx, rx = runs[0]
-        if rx - lx < int(w * 0.10):
-            return None
-        cx = (lx + rx) // 2
-        # 第一行最左侧卡片只可能在前 35% 宽度；更靠右的连续块是多列布局的
-        # 第二/第三张卡片，宁可交回 VLM 复核，也不能误点。
-        if cx > int(w * 0.35):
-            return None
-        return cx, y0 + (ct + cb) // 2
+        lx, rx, top, bottom = cards[0]
+        return (lx + rx) // 2, (top + bottom) // 2
 
     def _detect_search_first_video(self, shot: str) -> Optional[tuple[int, int]]:
         try:
@@ -1290,12 +1316,10 @@ class DouyinWorker:
             return None
 
     def _vlm_find_search_first_video(self, shot: str) -> Optional[tuple[int, int]]:
-        """VLM 裁剪复核：只在大概率含第一张封面的左上区域找，并校验坐标落在该区域内。"""
-        crop_ratio = (0.0, 0.10, 0.40, 0.72)
+        """最后兜底：整图 VLM 定位，仅校验在搜索结果页有效范围内，不限制列位置。"""
         loc = self.vlm.find_douyin_element(
             shot,
             "第一行最左侧第一个视频封面（带播放时长和点赞数的大图）的正中央，不是左上角返回箭头、不是顶部分类标签、不是相关搜索词条",
-            crop_ratio=crop_ratio,
         )
         if not loc.get("found") or not loc.get("center"):
             return None
@@ -1303,14 +1327,50 @@ class DouyinWorker:
         try:
             with Image.open(shot) as img:
                 w, h = img.size
-            x0, y0, x1, y1 = int(w * crop_ratio[0]), int(h * crop_ratio[1]), int(w * crop_ratio[2]), int(h * crop_ratio[3])
-            if not (x0 <= cx <= x1 and y0 <= cy <= y1):
-                logger.warning("VLM 第一个视频定位超出裁剪范围，忽略: (%d,%d)", cx, cy)
+            if not (w * 0.02 <= cx <= w * 0.98 and h * 0.08 <= cy <= h * 0.85):
+                logger.warning("VLM 第一个视频定位超出搜索页范围，忽略: (%d,%d)", cx, cy)
                 return None
         except Exception:
             pass
         logger.info("VLM 识别搜索结果第一个视频封面中心: (%d,%d)", cx, cy)
         return cx, cy
+
+    def _locate_first_search_video(
+        self, shot: str, exclude: Optional[tuple[int, int]] = None,
+    ) -> Optional[tuple[int, int]]:
+        """动态卡片边界 + 编号 VLM：语义选出第一行最左真实视频卡并返回像素中心。"""
+        try:
+            with Image.open(shot) as img:
+                arr = np.asarray(img.convert("RGB"))
+            cards = self._detect_search_cards_arr(arr)
+        except Exception as e:
+            logger.warning("搜索卡片检测失败: %s", e)
+            cards = []
+        if exclude and cards:
+            cards = [
+                c for c in cards
+                if abs((c[0] + c[1]) // 2 - exclude[0]) > 30
+                or abs((c[2] + c[3]) // 2 - exclude[1]) > 30
+            ]
+        if cards:
+            labeled = self._annotate_search_cards(
+                shot, cards, str(Path(shot).with_name("dy_search_numbered.png"))
+            )
+            result = self.vlm.recognize_numbered_search_card(labeled, len(cards))
+            idx = 0
+            if isinstance(result, dict):
+                try:
+                    idx = int(result.get("index") or 0)
+                except (TypeError, ValueError):
+                    idx = 0
+            if 1 <= idx <= len(cards):
+                lx, rx, top, bottom = cards[idx - 1]
+                logger.info("编号卡片 VLM 选中第 %d 张搜索卡片", idx)
+                return (lx + rx) // 2, (top + bottom) // 2
+            logger.warning("编号卡片 VLM 未给出有效编号，回退最左候选卡片")
+            lx, rx, top, bottom = cards[0]
+            return (lx + rx) // 2, (top + bottom) // 2
+        return self._vlm_find_search_first_video(shot)
 
     def _is_search_results_grid(self, shot: str) -> bool:
         """判断点击后是否仍停留在搜索结果网格，用于决定是否需要重试。"""
