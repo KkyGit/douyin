@@ -115,6 +115,9 @@
 - **[评论] 假展开链接抢占 links[0] 导致真链接永远排不到**：从机实测 `_detect_comment_expand_links_arr` 检出 `(2470,529)` 假链接（上一条回复操作行灰字）与 `(2443,1023)/(2443,1316)` 两个真链接；旧 `_try_expand_replies` 固定点 `links[0]`，点完无变化就结束展开并滚动，真链接永远没机会。修复：文字区域高度限制 10~36px，并按 X 列聚类，存在 ≥2 个同列链接时剔除偏离 >25px 的孤立候选；同屏点击无效的链接按头像列记入 `_failed_expand_ys`，后续轮跳过并继续尝试同屏下一个候选，滚动/误点纠正时清空。
   教训：确定性像素候选必须允许「失败后试下一个」，不能让一个误检点死锁整屏展开
   涉及：`core/douyin_worker.py`(_detect_comment_expand_links_arr/_try_expand_replies/_scroll_comments) `tests/test_douyin_worker.py`(新增 2 例，全量 122 passed)
+- **[适配] 主页+消息列表并排导致私信按钮左移、15 步无进展停止**：从机实测消息列表已打开但主页按钮被压到左侧，旧代码固定按整屏右半区找「私信」按钮，反复报未找到并触发 15 步熔断。改为动态锚点：以消息搜索条左边界为并排面板锚点收缩主页可用区域，主页按钮检测与 VLM 裁剪/结果校验均限制在该动态区域；若灰块左侧紧贴同高红色「关注」按钮则识别为主页私信按钮而非搜索条；「主页+消息列表并排」判为 `dm_inbox` 复合状态，直接进入会话查找，不再重复点主页私信按钮。
+  教训：布局状态变化要靠锚点与复合状态识别，不能每出现一种屏幕/布局就改一次固定比例阈值
+  涉及：`core/douyin_worker.py`(_profile_area_right/_profile_top_action_bounds/_detect_profile_dm_button_arr/_has_profile_action_pair_arr/_classify_pixel_state_arr/_action_on_profile) `tests/test_douyin_worker.py`(新增 1 例，全量 123 passed)
 
 ## v3.3.26 (2026-08-27)
 

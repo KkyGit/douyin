@@ -2241,11 +2241,41 @@ class DouyinWorker:
             self._cycle_started_at = None
             self._cycle_target = 0.0
 
+    def _profile_area_right(self, arr: np.ndarray) -> int:
+        """动态定位个人主页右边界：并排打开消息面板时以搜索条左边界为锚点。
+
+        若该灰块左侧紧贴同高红色「关注」按钮，则它是主页「私信」按钮而非
+        消息搜索条，主页仍独占全宽，不应收缩锚点。
+        """
+        h, w = arr.shape[:2]
+        bar = self._detect_dm_inbox_bar_arr(arr)
+        if bar is None:
+            return w
+        bar_minx, bar_miny, _bar_maxx, bar_maxy = bar
+        ry0, ry1 = max(0, bar_miny - int(h * 0.02)), min(h, bar_maxy + int(h * 0.02))
+        rx0 = max(0, bar_minx - int(w * 0.22))
+        sub = arr[ry0:ry1, rx0:bar_minx].astype(np.int16)
+        if sub.size:
+            r, g, b = sub[..., 0], sub[..., 1], sub[..., 2]
+            red = (r > 150) & ((r - g) > 50) & ((r - b) > 30)
+            cols = red.sum(axis=0)
+            active = np.nonzero(cols >= max(2, int((ry1 - ry0) * 0.25)))[0]
+            if (active.size >= int(w * 0.04)
+                    and bar_minx - (rx0 + int(active.max())) <= int(w * 0.02)):
+                return w
+        return max(int(w * 0.45), bar_minx)
+
+    def _profile_top_action_bounds(self, arr: np.ndarray) -> tuple[int, int, int, int]:
+        """按主页实际可用区域计算「关注/私信」按钮行 ROI，不依赖整屏固定比例。"""
+        h, _w = arr.shape[:2]
+        right = self._profile_area_right(arr)
+        return int(right * 0.55), int(h * 0.10), right, int(h * 0.28)
+
     def _detect_profile_dm_button_arr(self, arr: np.ndarray) -> Optional[tuple[int, int]]:
         """向量化检测个人主页右上角灰色「私信」按钮，返回全图坐标 (x, y) 或 None。"""
         h, w = arr.shape[:2]
-        x0, x1 = int(w * 0.70), w
-        y0, y1 = int(h * 0.10), int(h * 0.26)
+        x0, y0, x1, y1_top = self._profile_top_action_bounds(arr)
+        y1 = min(y1_top, int(arr.shape[0] * 0.26))
         rw, rh = x1 - x0, y1 - y0
         if rw < 50 or rh < 30:
             return None
@@ -2731,11 +2761,11 @@ class DouyinWorker:
         close_x = self._detect_dm_close_x_arr(arr)
         return close_x is not None and 0.06 * h <= close_x[1] <= 0.14 * h
 
-    @staticmethod
-    def _has_profile_action_pair_arr(arr: np.ndarray) -> bool:
-        """识别主页右上角「红色关注 + 灰色私信」按钮对，排除把私信按钮误当消息搜索条。"""
+    def _has_profile_action_pair_arr(self, arr: np.ndarray) -> bool:
+        """识别主页可用区域内的「红色关注 + 灰色私信」按钮对。"""
         h, w = arr.shape[:2]
-        x0, y0, x1, y1 = int(w * 0.60), int(h * 0.06), w, int(h * 0.26)
+        right = self._profile_area_right(arr)
+        x0, y0, x1, y1 = int(right * 0.55), int(h * 0.06), right, int(h * 0.26)
         if x1 <= x0 or y1 <= y0:
             return False
         sub = arr[y0:y1, x0:x1].astype(np.int16)
@@ -2766,7 +2796,7 @@ class DouyinWorker:
         ]
         grays = [
             bx for bx in boxes(gray_mask)
-            if w * 0.08 <= bx[2] <= w * 0.20 and h * 0.03 <= bx[3] <= h * 0.09
+            if w * 0.04 <= bx[2] <= w * 0.20 and h * 0.03 <= bx[3] <= h * 0.09
         ]
         return any(
             gx > rx and abs(gy - ry) <= h * 0.05
@@ -2789,14 +2819,23 @@ class DouyinWorker:
         # 靠「评论 tab 红线 + 暗面板」排除后再看其他状态。
         if self._has_comments_tab(arr):
             return S_COMMENTS
-        # 主页右上「关注+私信」按钮可能落入消息搜索条的 RGB/尺寸区间，
-        # 先用按钮对排除 profile，避免明明已回主页却继续判 dm_inbox。
-        if self._has_profile_action_pair_arr(arr):
+        # 动态锚点：先找消息搜索条，确定主页可用区域，再判主页按钮对。
+        # 「主页 + 消息列表」并排时属于复合布局，已进入私信列表流程，
+        # 直接交由 _action_send_dm 定位/搜索目标会话，不再反复点主页私信按钮。
+        inbox_bar = self._detect_dm_inbox_bar_arr(arr)
+        split_inbox = (
+            inbox_bar is not None
+            and self._profile_area_right(arr) <= w - int(w * 0.05)
+        )
+        profile_pair = self._has_profile_action_pair_arr(arr)
+        if split_inbox and profile_pair:
+            return S_DM_INBOX
+        if profile_pair:
             return S_PROFILE
-        if self._detect_dm_inbox_arr(arr) is not None:
+        if split_inbox:
             return S_DM_INBOX
         pdm = self._detect_profile_dm_button_arr(arr)
-        if pdm is not None and pdm[0] >= int(w * 0.85):
+        if pdm is not None and pdm[0] >= int(self._profile_area_right(arr) * 0.55):
             return S_PROFILE
         if self._is_profile_back_pos(self._detect_profile_back_arr(arr), w, h):
             return S_PROFILE
@@ -2888,9 +2927,18 @@ class DouyinWorker:
         if detected:
             sx, sy = detected
         else:
-            # 只在右上角「关注/私信」按钮区找，排除顶部中间的全局搜索框；
-            # VLM 结果再按全图坐标校验一次，避免误点搜索框。
-            crop_ratio = (0.70, 0.10, 1.0, 0.28)
+            # VLM 只裁剪「主页可用区域」的按钮行，并排消息面板打开时也会随锚点收缩；
+            # 结果再按同一动态区域校验，排除顶部全局搜索框与消息搜索条。
+            try:
+                with Image.open(shot) as img:
+                    arr = np.asarray(img.convert("RGB"))
+                ih, iw = arr.shape[:2]
+                bx0, by0, bx1, by1 = self._profile_top_action_bounds(arr)
+                crop_ratio = (bx0 / iw, by0 / ih, bx1 / iw, by1 / ih)
+            except Exception as e:
+                logger.warning("主页按钮区域定位失败: %s", e)
+                self._note_no_progress()
+                return
             loc = self.vlm.find_douyin_element(
                 shot, "个人主页右上角「关注」旁边的灰色「私信」按钮，不是顶部中间的搜索框",
                 crop_ratio=crop_ratio,
@@ -2900,15 +2948,10 @@ class DouyinWorker:
                 self._note_no_progress()
                 return
             sx, sy = int(loc["center"][0]), int(loc["center"][1])
-            try:
-                with Image.open(shot) as img:
-                    iw, ih = img.size
-                if not (sx >= iw * 0.85 and ih * 0.10 <= sy <= ih * 0.28):
-                    logger.warning("私信按钮定位落在按钮区外(%d,%d)，忽略，不点击搜索框", sx, sy)
-                    self._note_no_progress()
-                    return
-            except Exception:
-                pass
+            if not (bx0 <= sx <= bx1 and by0 <= sy <= by1):
+                logger.warning("私信按钮定位落在按钮区外(%d,%d)，忽略，不点击搜索框", sx, sy)
+                self._note_no_progress()
+                return
         x, y = self.browser.douyin_screenshot_to_screen(sx, sy)
         self._flow_add(button=f"私信按钮({sx},{sy})")
         self._click(x, y, "点击私信按钮")

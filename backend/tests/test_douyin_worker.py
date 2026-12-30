@@ -2841,3 +2841,35 @@ def test_try_expand_replies_tries_next_candidate_after_no_change(monkeypatch, tm
     assert [y for _x, y, _d in clicks] == [500, 800]
 
 
+def test_profile_and_inbox_split_uses_dynamic_anchor(monkeypatch, tmp_path: Path):
+    """主页与消息列表并排时按搜索条锚点收缩主页区域，并判为已进入私信列表"""
+    import numpy as np
+    from PIL import Image, ImageDraw
+
+    img = Image.new("RGB", (3024, 1674), (30, 32, 45))
+    d = ImageDraw.Draw(img)
+    # 右侧消息列表搜索条（锚点），主页按钮因面板并排而左移
+    d.rectangle((2300, 160, 2700, 220), fill=(70, 71, 80))
+    d.rounded_rectangle((1900, 200, 2090, 270), radius=30, fill=(234, 68, 90))
+    d.rounded_rectangle((2100, 200, 2260, 270), radius=30, fill=(109, 111, 117))
+    arr = np.asarray(img)
+    path = tmp_path / "split.png"
+    img.save(path)
+
+    w, vlm, browser, _ = make_worker()
+    assert w._profile_area_right(arr) == 2300
+    bx0, by0, bx1, by1 = w._profile_top_action_bounds(arr)
+    assert bx1 == 2300 and bx0 < 1900 and by0 <= 200 <= by1
+    assert w._has_profile_action_pair_arr(arr) is True
+    assert w._detect_profile_dm_button_arr(arr) == (2180, 235)
+    assert w._classify_pixel_state_arr(arr) == "dm_inbox"
+
+    w._pending_user = "目标"
+    w._verify_state = lambda *a, **k: True
+    monkeypatch.setattr(browser, "douyin_screenshot_to_screen", lambda x, y: (x, y))
+    clicks = []
+    w._click = lambda x, y, desc: clicks.append((x, y, desc))
+    w._action_on_profile(str(path), "目标")
+    assert clicks == [(2180, 235, "点击私信按钮")]
+
+
