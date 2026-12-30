@@ -3280,3 +3280,78 @@ def test_vlm_match_comment_intent_parses(monkeypatch):
     assert data["matched"] is True and data["keyword"] == "怎么买"
 
 
+def test_action_send_dm_reopens_profile_to_reach_direct_chat(monkeypatch):
+    """目标不在消息列表时，关列表再点一次主页私信，直达个人聊天并发送"""
+    from PIL import Image, ImageDraw
+
+    td = tempfile.TemporaryDirectory()
+    inbox_shot = str(Path(td.name) / "inbox.png")
+    img = Image.new("RGB", (3024, 1674), (30, 32, 40))
+    ImageDraw.Draw(img).rectangle((2300, 160, 2700, 220), fill=(70, 71, 80))
+    img.save(inbox_shot)
+
+    w, vlm, browser, _ = make_worker(state_seq=["dm"])
+    w.wait["inbox_settle"] = 0.1
+    w._pending_user = "乐悠悠✔"
+    w._pending_message = "你好"
+    w._detected_inputs = 0
+    w._detect_dm_input_send = lambda s: (
+        (None, None) if s == inbox_shot else ((2500, 1500), (2900, 1500))
+    )
+    w._locate_profile_dm_button = lambda s: (2100, 250)
+    w._detect_dm_close_x_arr = lambda arr: (2960, 165)
+    w._verify_state = lambda *a, **k: True
+    reopen_shots = iter([inbox_shot, "dy_dm_reopen.png"])
+    browser.take_douyin_screenshot.side_effect = lambda **k: next(reopen_shots, "dy_dm_reopen.png")
+    clicks = []
+    w._click = lambda x, y, desc: clicks.append((x, y, desc))
+    monkeypatch.setattr(
+        vlm, "find_douyin_conversation",
+        lambda *a, **k: pytest.fail("直达个人聊天，不应再搜索消息列表"),
+    )
+
+    w._action_send_dm(inbox_shot, "乐悠悠✔")
+
+    assert [c[2] for c in clicks[:2]] == ["关闭消息列表", "再次点击主页私信按钮"]
+    assert w._from_inbox is False
+    assert w.action.type_chinese.call_args.args[0] == "你好"
+    td.cleanup()
+
+
+def test_action_send_dm_reopen_still_inbox_falls_back_to_search(monkeypatch):
+    """二次点击仍打开消息列表时，回退原有的会话定位/搜索流程"""
+    from PIL import Image, ImageDraw
+
+    td = tempfile.TemporaryDirectory()
+    inbox_shot = str(Path(td.name) / "inbox.png")
+    img = Image.new("RGB", (3024, 1674), (30, 32, 40))
+    ImageDraw.Draw(img).rectangle((2300, 160, 2700, 220), fill=(70, 71, 80))
+    img.save(inbox_shot)
+
+    w, vlm, browser, _ = make_worker(state_seq=["dm"])
+    w.wait["inbox_settle"] = 0.1
+    w._pending_user = "乐悠悠✔"
+    w._detect_dm_input_send = lambda s: (None, None)
+    w._locate_profile_dm_button = lambda s: (2100, 250)
+    w._detect_dm_close_x_arr = lambda arr: (2960, 165)
+    w._verify_state = lambda *a, **k: True
+    browser.take_douyin_screenshot.return_value = inbox_shot
+    monkeypatch.setattr(
+        vlm, "find_douyin_conversation",
+        lambda s, target, crop_ratio=None: (
+            {"found": True, "center": [2500, 420]}
+            if w.action.type_chinese.call_count > 0 else {"found": False}
+        ),
+    )
+    clicks = []
+    w._click = lambda x, y, desc: clicks.append((x, y, desc))
+
+    w._action_send_dm(inbox_shot, "乐悠悠✔")
+
+    assert [c[2] for c in clicks[:2]] == ["关闭消息列表", "再次点击主页私信按钮"]
+    assert w.action.type_chinese.call_args.args[0] == "乐悠悠✔"
+    assert (2500, 420, "点击目标用户会话") in clicks
+    assert w._from_inbox is True
+    td.cleanup()
+
+

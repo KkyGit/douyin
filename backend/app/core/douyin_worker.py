@@ -3162,35 +3162,12 @@ class DouyinWorker:
                         return
 
         self._set_step(f"主页：给「{target}」发送私信...")
-        detected = self._detect_profile_dm_button(shot)
-        if detected:
-            sx, sy = detected
-        else:
-            # VLM 只裁剪「主页可用区域」的按钮行，并排消息面板打开时也会随锚点收缩；
-            # 结果再按同一动态区域校验，排除顶部全局搜索框与消息搜索条。
-            try:
-                with Image.open(shot) as img:
-                    arr = np.asarray(img.convert("RGB"))
-                ih, iw = arr.shape[:2]
-                bx0, by0, bx1, by1 = self._profile_top_action_bounds(arr)
-                crop_ratio = (bx0 / iw, by0 / ih, bx1 / iw, by1 / ih)
-            except Exception as e:
-                logger.warning("主页按钮区域定位失败: %s", e)
-                self._note_no_progress()
-                return
-            loc = self.vlm.find_douyin_element(
-                shot, "个人主页右上角「关注」旁边的灰色「私信」按钮，不是顶部中间的搜索框",
-                crop_ratio=crop_ratio,
-            )
-            if not loc.get("found") or not loc.get("center"):
-                logger.warning("未找到私信按钮")
-                self._note_no_progress()
-                return
-            sx, sy = int(loc["center"][0]), int(loc["center"][1])
-            if not (bx0 <= sx <= bx1 and by0 <= sy <= by1):
-                logger.warning("私信按钮定位落在按钮区外(%d,%d)，忽略，不点击搜索框", sx, sy)
-                self._note_no_progress()
-                return
+        detected = self._locate_profile_dm_button(shot)
+        if not detected:
+            logger.warning("未找到私信按钮")
+            self._note_no_progress()
+            return
+        sx, sy = detected
         x, y = self.browser.douyin_screenshot_to_screen(sx, sy)
         self._flow_add(button=f"私信按钮({sx},{sy})")
         self._click(x, y, "点击私信按钮")
@@ -3198,6 +3175,91 @@ class DouyinWorker:
         self._pending_user = target
         self._from_inbox = False  # 从主页直接进入，会话天然属于当前用户
         self._verify_state({S_DM, S_DM_INBOX}, "after_private_msg", "打开私信面板")
+
+    def _locate_profile_dm_button(self, shot: str) -> Optional[tuple[int, int]]:
+        """动态定位主页「私信」按钮：像素检测优先，失败用动态 ROI 的 VLM 兜底。
+
+        主页可用区域按消息搜索条等锚点实时收缩，并排消息面板打开时也一样适用。
+        """
+        detected = self._detect_profile_dm_button(shot)
+        if detected:
+            return detected
+        try:
+            with Image.open(shot) as img:
+                arr = np.asarray(img.convert("RGB"))
+            ih, iw = arr.shape[:2]
+            bx0, by0, bx1, by1 = self._profile_top_action_bounds(arr)
+            crop_ratio = (bx0 / iw, by0 / ih, bx1 / iw, by1 / ih)
+        except Exception as e:
+            logger.warning("主页按钮区域定位失败: %s", e)
+            return None
+        loc = self.vlm.find_douyin_element(
+            shot, "个人主页右上角「关注」旁边的灰色「私信」按钮，不是顶部中间的搜索框",
+            crop_ratio=crop_ratio,
+        )
+        if not loc.get("found") or not loc.get("center"):
+            return None
+        sx, sy = int(loc["center"][0]), int(loc["center"][1])
+        if not (bx0 <= sx <= bx1 and by0 <= sy <= by1):
+            logger.warning("私信按钮定位落在按钮区外(%d,%d)，忽略，不点击搜索框", sx, sy)
+            return None
+        return sx, sy
+
+    def _try_direct_dm_by_reopen(
+        self, shot: str, target: str,
+    ) -> tuple[Optional[str], Optional[tuple[tuple[int, int], Optional[tuple[int, int]]]]]:
+        """消息列表中没有目标会话时，关掉列表再点一次主页「私信」直达个人聊天。
+
+        抖音电脑版实况：主页第一次点「私信」打开的是「消息」会话列表，目标
+        用户可能不在列表里；关闭列表后再点一次主页「私信」，会直接进入该主页
+        用户的个人私聊窗口。全程动态检测关闭 X 与私信按钮，不写死坐标或比例。
+        返回 (最新截图, (输入框, 发送按钮))；未直达时输入框为 None。
+        """
+        if not self._pending_user or self.dry_run:
+            return None, None
+        try:
+            with Image.open(shot) as img:
+                arr = np.asarray(img.convert("RGB"))
+        except Exception:
+            return None, None
+        # 仅当「主页 + 消息列表」并排、消息面板关闭 X 与主页私信按钮都可动态检出时尝试
+        close = self._detect_dm_close_x_arr(arr)
+        if close is None:
+            return None, None
+        if self._locate_profile_dm_button(shot) is None:
+            return None, None
+        self._set_step(f"消息列表未出现「{target}」：关闭列表，再次点击主页私信直达个人聊天...")
+        cx, cy = self.browser.douyin_screenshot_to_screen(*close)
+        self._click(cx, cy, "关闭消息列表")
+        self._wait("after_click")
+        profile_shot = self.browser.take_douyin_screenshot(
+            filename="dy_profile_reopen.png", quiet=True,
+        )
+        if not profile_shot:
+            return None, None
+        dm_btn = self._locate_profile_dm_button(profile_shot)
+        if dm_btn is None:
+            logger.warning("关闭消息列表后未检出主页私信按钮，回退消息列表流程")
+            return profile_shot, None
+        bx, by = self.browser.douyin_screenshot_to_screen(*dm_btn)
+        self._flow_add(
+            button=f"二次私信按钮({dm_btn[0]},{dm_btn[1]})",
+            judgment="关闭消息列表后再次点击主页私信",
+        )
+        self._click(bx, by, "再次点击主页私信按钮")
+        self._wait("after_click")
+        dm_shot = self.browser.take_douyin_screenshot(
+            filename="dy_dm_reopen.png", quiet=True,
+        )
+        if not dm_shot:
+            return profile_shot, None
+        input_pt, send_pt = self._detect_dm_input_send(dm_shot)
+        if input_pt is not None:
+            logger.info("二次点击主页私信直达「%s」个人聊天，跳过消息列表搜索", target)
+            self._flow_add(judgment="二次点击私信直达个人聊天")
+            return dm_shot, (input_pt, send_pt)
+        logger.info("二次点击私信仍打开消息列表，回退列表定位/搜索")
+        return dm_shot, None
 
     @staticmethod
     def _effective_common_run(a: str, b: str) -> bool:
@@ -3305,6 +3367,23 @@ class DouyinWorker:
         # 1. 定位输入框与发送按钮：优先像素检测，失败回退 VLM
         input_pt, send_pt = self._detect_dm_input_send(shot)
         dm_ratio = self._shot_panel_ratio(shot, "dm_panel")
+        # 主页点私信后先弹出「消息」列表且目标不在首位时，关列表再点一次主页私信，
+        # 抖音会直达该主页用户的个人聊天；成功则跳过后面的会话搜索/滚动流程。
+        if input_pt is None and self._detect_dm_inbox(shot) is not None:
+            reopen_shot, direct = self._try_direct_dm_by_reopen(shot, target)
+            if direct is not None:
+                shot = reopen_shot
+                input_pt, send_pt = direct
+                dm_ratio = self._shot_panel_ratio(shot, "dm_panel")
+                self._from_inbox = False
+            elif reopen_shot is not None:
+                shot = reopen_shot
+                input_pt, send_pt = self._detect_dm_input_send(shot)
+                dm_ratio = self._shot_panel_ratio(shot, "dm_panel")
+                if input_pt is None and self._detect_dm_inbox(shot) is None:
+                    logger.warning("关闭消息列表后界面无法识别，下轮重新判定")
+                    self._note_no_progress()
+                    return
         if input_pt is None:
             # 新会话：点「私信」后打开的是「消息」会话列表面板。该列表异步加载，
             # 目标用户约 1s 后才刷新到第一行——必须等它出现再点，否则会误点上一次的
