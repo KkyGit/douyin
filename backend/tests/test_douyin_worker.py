@@ -1912,34 +1912,8 @@ def test_find_douyin_window_ignores_document_titles(monkeypatch):
     assert BrowserController().find_douyin_window() is None
 
 
-def test_detect_video_play_state_arr():
-    """左下角两条竖杠=播放中，三角=已暂停"""
-    import numpy as np
-
-    w, h = 600, 400
-    # 播放中：两条白色竖杠
-    playing = np.full((h, w, 3), 24, dtype=np.uint8)
-    playing[int(h * 0.97):int(h * 0.985), 8:12] = 255
-    playing[int(h * 0.97):int(h * 0.985), 18:22] = 255
-    state = DouyinWorker._detect_video_play_state_arr(None, playing)
-    assert state is not None and state[0] is True
-    assert 8 <= state[1][0] <= 22 and int(h * 0.97) <= state[1][1] <= int(h * 0.985)
-
-    # 已暂停：向右三角
-    paused = np.full((h, w, 3), 24, dtype=np.uint8)
-    for dy in range(10):
-        paused[int(h * 0.965) + dy, 8:9 + dy] = 255
-    state = DouyinWorker._detect_video_play_state_arr(None, paused)
-    assert state is not None and state[0] is False
-
-    # 无图标：返回 None 交回 VLM
-    assert DouyinWorker._detect_video_play_state_arr(
-        None, np.full((h, w, 3), 24, dtype=np.uint8)
-    ) is None
-
-
-def test_pause_video_before_opening_comments(monkeypatch):
-    """视频播放时先点左下角暂停，再点评论图标；已暂停则不点暂停"""
+def test_open_comments_does_not_pause_video(monkeypatch):
+    """打开评论区不再点击左下角暂停按钮"""
     from PIL import Image
 
     td = tempfile.TemporaryDirectory()
@@ -1950,14 +1924,8 @@ def test_pause_video_before_opening_comments(monkeypatch):
     w._click = lambda x, y, desc: clicks.append(desc)
     w._detect_feed_comment_icon = lambda shot: (2933, 1314)
     w._verify_state = lambda *a, **k: True
-    w._detect_video_play_state_arr = lambda arr: (True, (47, 1853))
     w._action_open_comments(shot)
-    assert clicks == ["暂停视频播放", "打开评论区"]
-
-    clicks.clear()
-    w._detect_video_play_state_arr = lambda arr: (False, (47, 1853))
-    w._action_open_comments(shot)
-    assert clicks == ["打开评论区"], "已暂停时不应多点一次暂停"
+    assert clicks == ["打开评论区"]
     td.cleanup()
 
 
@@ -2050,9 +2018,9 @@ def test_return_to_comments_disables_autoplay_and_repauses(monkeypatch):
     }
 
     w._action_pick_commenter(shot)
-    assert "关闭连播" in clicks and "暂停视频播放" in clicks, clicks
+    assert "关闭连播" in clicks, clicks
+    assert "暂停视频播放" not in clicks, clicks
     assert clicks.index("关闭连播") < clicks.index("点击头像-target"), clicks
-    assert clicks.index("暂停视频播放") < clicks.index("点击头像-target"), clicks
     td.cleanup()
 
 
@@ -2769,7 +2737,6 @@ def test_action_pick_commenter_uses_numbered_pixel_centers(monkeypatch, tmp_path
     w, vlm, browser, _ = make_worker(dry_run=True)
     monkeypatch.setattr(w, "_wait_for_comments_loaded", lambda s: s)
     monkeypatch.setattr(w, "_disable_autoplay_if_on", lambda s: None)
-    monkeypatch.setattr(w, "_pause_video_if_playing", lambda s, **k: None)
     monkeypatch.setattr(w, "_crop", lambda s, ratio: (str(crop_path), 2116, 0))
     monkeypatch.setattr(w, "_detect_comment_avatars", lambda path: avatars)
     monkeypatch.setattr(w, "_verify_state", lambda *a, **k: True)
@@ -2909,7 +2876,6 @@ def test_action_pick_commenter_skips_self_reply_chain(monkeypatch, tmp_path: Pat
     w, vlm, browser, _ = make_worker(dry_run=True)
     monkeypatch.setattr(w, "_wait_for_comments_loaded", lambda s: s)
     monkeypatch.setattr(w, "_disable_autoplay_if_on", lambda s: None)
-    monkeypatch.setattr(w, "_pause_video_if_playing", lambda s, **k: None)
     monkeypatch.setattr(w, "_crop", lambda s, ratio: (str(crop_path), 2116, 0))
     monkeypatch.setattr(w, "_detect_comment_avatars", lambda path: avatars)
     monkeypatch.setattr(w, "_verify_state", lambda *a, **k: True)

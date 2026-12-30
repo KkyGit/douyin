@@ -130,6 +130,8 @@
   涉及：`core/douyin_worker.py`(_effective_common_run/_panel_name_matches_target/_pending_avatar_matches/_verify_dm_recipient/_action_pick_commenter) `tests/test_douyin_worker.py`(新增 2 例，全量 134 passed)
 - **[适配] 右侧面板左边界与操作栏列动态化**：评论/私信面板仍固定从 `0.70w` 裁剪、右侧操作栏固定在 `0.90~0.99w`，并排面板或新图标出现时会漏检。改为动态锚点：消息搜索条在右半区自适应定位，或按暗面板亮度跃降找面板左边界；右侧操作栏按成列亮色图标 x 聚类动态定位；所有评论/私信裁剪、VLM 复核区域与评论图标检测均改用动态边界，找不到明确边界才回退默认比例。
   涉及：`core/douyin_worker.py`(_right_panel_left_x/_panel_crop_ratio/_panel_arr/_crop_right_panel/_detect_feed_action_column/_detect_feed_comment_icon_arr/_detect_dm_inbox_bar_arr/_action_pick_commenter/_action_open_comments/_action_send_dm/_try_expand_replies) `tests/test_douyin_worker.py`(新增 2 例，全量 136 passed)
+- **[视频] 去掉进评论区前暂停视频**：按新要求删除 `_pause_video_if_playing` 两处调用、左下角播放/暂停像素识别与 VLM `detect_douyin_play_state`，打开评论区/识别评论时不再点暂停；保留 `_disable_autoplay_if_on` 关闭红色「连播」以免自动轮播切走当前视频。
+  涉及：`core/douyin_worker.py`(_action_open_comments/_action_pick_commenter) `core/vlm.py` `tests/test_douyin_worker.py`(更新 3 例，全量 135 passed)
 
 ## v3.3.26 (2026-08-27)
 

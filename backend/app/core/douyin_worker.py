@@ -1753,58 +1753,6 @@ class DouyinWorker:
             logger.warning("右侧评论图标像素检测失败: %s", e)
             return None
 
-    def _detect_video_play_state_arr(
-        self, arr: np.ndarray,
-    ) -> Optional[tuple[bool, tuple[int, int]]]:
-        """识别视频左下角播放/暂停按钮：两条竖杠(❚❚)=播放中，三角(▶)=已暂停。
-
-        Returns:
-            (playing, (center_x, center_y))，截图坐标；识别不到返回 None 交回 VLM。
-        """
-        h, w = arr.shape[:2]
-        x0, x1 = 0, int(w * 0.05)
-        y0, y1 = int(h * 0.96), h
-        if y1 <= y0 or x1 <= x0:
-            return None
-        roi = arr[y0:y1, x0:x1]
-        # 白色图标：排除底部彩色进度条与红色「连播」开关
-        bright = (roi.min(axis=2) > 150)
-        # 去掉横贯整栏的细进度线
-        bright[bright.sum(axis=1) > (x1 - x0) * 0.5] = False
-        cols = bright.sum(axis=0)
-        active = np.nonzero(cols > 0)[0]
-        if active.size < 6:
-            return None
-        groups: list[tuple[int, int]] = []
-        start = prev = int(active[0])
-        for v in active[1:]:
-            v = int(v)
-            if v - prev > 2:
-                groups.append((start, prev))
-                start = v
-            prev = v
-        groups.append((start, prev))
-        ys = np.nonzero(bright.any(axis=1))[0]
-        bbox_w = int(active[-1] - active[0] + 1)
-        if ys.size < max(6, int((y1 - y0) * 0.1)) or bbox_w < 8:
-            return None
-        if len(groups) == 2:
-            g0, g1 = groups
-            w0, w1 = g0[1] - g0[0] + 1, g1[1] - g1[0] + 1
-            gap = g1[0] - g0[1] - 1
-            if not (gap >= 3
-                    and max(w0, w1) <= bbox_w * 0.4
-                    and abs(w0 - w1) <= max(3, bbox_w * 0.3)):
-                return None
-            playing = True
-        elif len(groups) == 1:
-            playing = False
-        else:
-            return None
-        cx = x0 + (int(active[0]) + int(active[-1])) // 2
-        cy = y0 + (int(ys[0]) + int(ys[-1])) // 2
-        return playing, (cx, cy)
-
     def _detect_autoplay_toggle_arr(self, arr: np.ndarray) -> Optional[tuple[int, int]]:
         """检测底部控制栏「连播」红色开启开关，返回中心坐标；灰色(已关)或未找到返回 None。"""
         h, w = arr.shape[:2]
@@ -1841,49 +1789,9 @@ class DouyinWorker:
         self._click(x, y, "关闭连播")
         self._wait("after_click")
 
-    def _pause_video_if_playing(
-        self, shot: str, allow_vlm_fallback: bool = True,
-    ) -> None:
-        """视频正在播放时点左下角暂停按钮，防止自动轮播/恢复播放打断评论区操作。"""
-        if self.dry_run:
-            return
-        detected = None
-        try:
-            with Image.open(shot) as img:
-                arr = np.asarray(img.convert("RGB"))
-            detected = self._detect_video_play_state_arr(arr)
-        except Exception as e:
-            logger.warning("视频播放状态像素检测失败: %s", e)
-        if detected is None:
-            if not allow_vlm_fallback:
-                return
-            result = self.vlm.detect_douyin_play_state(shot)
-            if result.get("error"):
-                logger.warning("视频播放状态识别失败，跳过暂停: %s", result["error"])
-                return
-            if result.get("playing") and result.get("button_center"):
-                sx, sy = map(int, result["button_center"])
-                self._set_step("视频播放中：先暂停视频，防止自动轮播...")
-                x, y = self.browser.douyin_screenshot_to_screen(sx, sy)
-                self._click(x, y, "暂停视频播放")
-                self._wait("after_click")
-            else:
-                logger.info("视频未处于播放状态或按钮不可见，跳过暂停")
-            return
-        playing, (sx, sy) = detected
-        if not playing:
-            logger.info("视频已暂停，直接打开评论区")
-            return
-        self._set_step("视频播放中：先暂停视频，防止自动轮播...")
-        x, y = self.browser.douyin_screenshot_to_screen(sx, sy)
-        self._click(x, y, "暂停视频播放")
-        self._wait("after_click")
-
     def _action_open_comments(self, shot: str) -> None:
-        """feed：关连播并暂停视频，再点击视频右侧评论图标打开评论面板（兼容推荐页与搜索详情页）"""
+        """feed：关连播后点击视频右侧评论图标打开评论面板（兼容推荐页与搜索详情页）"""
         self._disable_autoplay_if_on(shot)
-        # 纯像素判播放状态：不确定时不回退远端 VLM，避免搜索详情页卡在暂停判断上
-        self._pause_video_if_playing(shot, allow_vlm_fallback=False)
         self._set_step("视频界面：打开评论区...")
         detected = self._detect_feed_comment_icon(shot)
         if detected:
@@ -2158,9 +2066,8 @@ class DouyinWorker:
         # 刚打开评论区时可能仍是「加载中」：等头像渲染出来再识别，
         # 否则会误判为本屏无用户而滚动，直接跳过最前面的几条评论。
         shot = self._wait_for_comments_loaded(shot)
-        # 从主页返回评论区后抖音可能自动恢复播放，识别评论前再确认一次暂停/关连播
+        # 从主页返回评论区后仍关闭可能重新亮起的「连播」，不再暂停视频
         self._disable_autoplay_if_on(shot)
-        self._pause_video_if_playing(shot, allow_vlm_fallback=False)
         crop_path, ox, oy = self._crop_right_panel(shot, "comment_panel")
 
         # 先做像素检测（约 30ms），用于配对与识别缓存 key

@@ -106,19 +106,6 @@ _PROMPT_DOUYIN_FIND_CONVERSATION = """分析这张抖音私信会话列表截图
 - 列表里还没有「{target}」时 found 设为 false，center 为 null，不要猜位置
 只返回JSON，不要其他文字。"""
 
-# 识别视频左下角播放/暂停按钮状态（防止自动连播轮播切走当前视频）
-_PROMPT_DOUYIN_PLAY_STATE = """分析这张抖音视频播放器底部控制栏的截图，只返回JSON：
-{
-  "playing": true/false,
-  "button_center": [x, y]
-}
-字段说明：
-- 左下角显示「暂停」图标（两条竖杠 ❚❚）说明视频正在播放，playing 为 true
-- 显示「播放」图标（向右三角形 ▶）说明视频已暂停，playing 为 false
-- button_center 是该播放/暂停按钮中心的像素坐标 [x, y]（以本图左上角为原点）
-- 看不清图标时 button_center 为 null
-只返回JSON，不要其他文字。"""
-
 # 识别个人主页顶部的身份信息，用于排除同行/营销号
 _PROMPT_DOUYIN_PROFILE_INFO = """分析这张抖音个人主页截图，只识别顶部个人资料区的身份信息，返回JSON：
 {
@@ -479,56 +466,6 @@ class VLMEngine:
                 except (TypeError, ValueError):
                     pass
         return {"found": False, "center": None}
-
-    def detect_douyin_play_state(
-        self,
-        screenshot_path: str | Path,
-        crop_ratio: tuple[float, float, float, float] = (0.0, 0.93, 0.22, 1.0),
-    ) -> dict:
-        """识别视频左下角播放/暂停状态（像素检测不确定时的 VLM 兜底）
-
-        Returns:
-            {"playing": bool | None, "button_center": [x, y] | None}
-            button_center 已换算为全图坐标；失败含 "error"
-        """
-        if self.mode == "disabled":
-            return {"playing": None, "button_center": None, "error": "VLM disabled"}
-        search_path = screenshot_path
-        crop_box = None
-        try:
-            from PIL import Image
-
-            img = Image.open(str(screenshot_path))
-            w, h = img.size
-            crop_box = (
-                int(w * crop_ratio[0]), int(h * crop_ratio[1]),
-                int(w * crop_ratio[2]), int(h * crop_ratio[3]),
-            )
-            tmp_path = str(screenshot_path).replace(".png", "_playbar.png")
-            img.crop(crop_box).save(tmp_path)
-            search_path = tmp_path
-        except Exception as e:
-            logger.warning("播放状态裁剪失败，降级全图: %s", e)
-            crop_box = None
-            search_path = screenshot_path
-
-        result = self._call_with_retry(search_path, _PROMPT_DOUYIN_PLAY_STATE)
-        if not isinstance(result, dict):
-            return {"playing": None, "button_center": None, "error": "bad_response"}
-        playing = result.get("playing")
-        if not isinstance(playing, bool):
-            playing = None
-        center = result.get("button_center")
-        if isinstance(center, (list, tuple)) and len(center) == 2:
-            try:
-                lx, ly = int(center[0]), int(center[1])
-                if crop_box:
-                    lx += crop_box[0]
-                    ly += crop_box[1]
-                return {"playing": playing, "button_center": [lx, ly]}
-            except (TypeError, ValueError):
-                pass
-        return {"playing": playing, "button_center": None}
 
     def test_connection(self) -> dict:
         """测试当前配置的连接是否可用"""
