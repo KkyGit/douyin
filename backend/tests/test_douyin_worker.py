@@ -3404,3 +3404,50 @@ def test_action_send_dm_reopen_dismisses_profile_popup_menu(monkeypatch):
     td.cleanup()
 
 
+def test_hough_avatar_fallback_when_components_merge_with_text():
+    """头像与昵称粘连导致连通域漏检时，Hough 圆列兜底检出真实头像列"""
+    import numpy as np
+    from PIL import Image, ImageDraw
+
+    rng = np.random.default_rng(0)
+    arr = np.full((1600, 900, 3), (28, 28, 40), dtype=np.uint8)
+    yy, xx = np.ogrid[:1600, :900]
+    texture = rng.normal(150, 35, (1600, 900)).clip(40, 230).astype(np.uint8)
+    for cy in (400, 700, 1000):
+        # 带纹理的彩色头像圆 + 紧连右侧昵称灰条（会让连通域变成竖长块）
+        disk = ((xx - 120) ** 2 + (yy - cy) ** 2) <= 40 ** 2
+        for c in range(3):
+            arr[:, :, c] = np.where(disk, texture, arr[:, :, c])
+        arr[cy - 30:cy - 12, 155:300] = (150, 150, 150)
+    # 另一列文字噪点小圆，不应成为主头像列
+    img = Image.fromarray(arr)
+    draw = ImageDraw.Draw(img)
+    for cy in (450, 750, 1050):
+        draw.ellipse((500, cy - 25, 550, cy + 25), fill=(120, 120, 120))
+    got = DouyinWorker._detect_comment_avatars_hough_arr(np.asarray(img))
+    ys = sorted(y for _x, y in got)
+    assert len(ys) >= 3
+    assert all(any(abs(y - expect) <= 25 for y in ys) for expect in (400, 700, 1000))
+
+
+def test_expand_link_guard_rejects_video_click():
+    """展开链接候选落在评论面板左边界外（视频区）时拒绝点击"""
+    from PIL import Image, ImageDraw
+
+    td = tempfile.TemporaryDirectory()
+    shot = str(Path(td.name) / "comments.png")
+    img = Image.new("RGB", (3024, 1674), (140, 120, 100))  # 视频画面较亮
+    draw = ImageDraw.Draw(img)
+    draw.rectangle((2125, 0, 3024, 1674), fill=(22, 24, 34))  # 暗色评论面板
+    for cy in (440, 760, 1130):
+        draw.ellipse((2180, cy - 40, 2260, cy + 40), fill=(130, 100, 90))
+    draw.text((2400, 650), "展开5条回复", fill=(150, 150, 150))
+    img.save(shot)
+
+    w, _vlm, _browser, _ = make_worker()
+    avatars = [(83, 440), (83, 760), (83, 1130)]  # 裁剪坐标，ox=2125
+    assert w._expand_link_inside_comments(shot, 2442, 663, avatars, 2125) is True
+    assert w._expand_link_inside_comments(shot, 2094, 530, avatars, 2125) is False
+    td.cleanup()
+
+

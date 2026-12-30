@@ -5,6 +5,9 @@
 
 ## v3.3.27 (2026-12-28)
 
+- **[评论] 从机误点视频画面导致暂停 + 展开后漏检头像跳过回复用户**：展开链接像素候选未校验是否在评论面板内，面板左边界外侧的视频灰线被当成「展开N条回复」点击；头像连通域与昵称文字粘连/尺寸失配时只检出 1 个，导致展开出的回复用户被直接滚过。修复：新增 `_expand_link_inside_comments` 三重动态校验（评论面板左边界、头像列右侧、候选亮度接近面板背景）拦住视频区假链接；新增 `_detect_comment_avatars_hough_arr` 在连通域无法形成头像竖列时用 Hough 圆列兜底，半径/间距按裁剪宽度比例自适应。全程不写死坐标或屏幕阈值。
+  涉及：`douyin_worker.py`(_expand_link_inside_comments/_detect_comment_avatars_hough_arr/_detect_comment_avatars_arr/_try_expand_replies) `tests/test_douyin_worker.py`（新增 2 例）
+
 - **[私信] 消息列表里找不到目标会话（从机实测）**：主页第一次点「私信」弹出「消息」会话列表，目标用户不在列表内，原有搜索/滚动 3 页仍找不到。修复：主页+消息列表并排且动态检出面板关闭 X 与主页私信按钮时，先关闭消息列表再点一次主页私信，抖音会直达该主页用户的个人聊天，跳过列表搜索；未直达则回退原有搜索/滚动。全程动态锚点，不写死坐标或比例。
   涉及：`douyin_worker.py`(_locate_profile_dm_button/_try_direct_dm_by_reopen/_action_send_dm/_action_on_profile) `tests/test_douyin_worker.py`（新增 2 例）
 - **[私信] 关消息列表后悬停弹出「举报账号/拉黑」菜单挡住私信按钮**：关闭消息面板后主页撑满窗口，原关闭 X 位置正好落到「分享主页 …」上，悬停弹出菜单覆盖灰色私信按钮。修复：关列表后立刻把光标移到动态计算的标题栏空白安全点；像素未检出私信按钮时先用 VLM 判弹出菜单，命中则点击空白区关闭并重新移开光标，再点私信，避免误点「举报/拉黑」。

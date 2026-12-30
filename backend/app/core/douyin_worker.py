@@ -1949,6 +1949,61 @@ class DouyinWorker:
         self._click(x, y, "打开评论区")
         self._verify_state({S_COMMENTS}, "after_open_comments", "打开评论区")
 
+    @staticmethod
+    def _detect_comment_avatars_hough_arr(arr: np.ndarray) -> list[tuple[int, int]]:
+        """Hough 圆兜底检测评论头像：应对头像与昵称文字粘连、尺寸阈值漏检。
+
+        按裁剪宽度比例定圆半径范围与最小间距（屏幕归一化后自动适配分辨率），
+        再按 x 聚类取最左侧的头像竖列；文字里的零碎小圆不成列会被丢弃。
+        """
+        try:
+            import cv2
+        except Exception:
+            return []
+        h, w = arr.shape[:2]
+        if h < 100 or w < 100:
+            return []
+        y0 = int(h * 0.08)
+        band = arr[y0:, :int(w * 0.42)]
+        gray = cv2.medianBlur(cv2.cvtColor(band, cv2.COLOR_RGB2GRAY), 5)
+        min_r, max_r = max(16, int(w * 0.025)), int(w * 0.07)
+        if max_r <= min_r:
+            return []
+        circles = cv2.HoughCircles(
+            gray, cv2.HOUGH_GRADIENT, dp=1.2,
+            minDist=max(60, int(w * 0.08)),
+            param1=100, param2=36,
+            minRadius=min_r, maxRadius=max_r,
+        )
+        if circles is None:
+            return []
+        pts = np.round(circles[0]).astype(int)
+        cols: list[list[tuple[int, int, int]]] = []
+        for x, y, r in pts:
+            for col in cols:
+                if abs(x - sum(p[0] for p in col) / len(col)) <= 22:
+                    col.append((int(x), int(y) + y0, int(r)))
+                    break
+            else:
+                cols.append([(int(x), int(y) + y0, int(r))])
+        strong = []
+        for col in cols:
+            if len(col) < 2:
+                continue
+            pts_sorted = sorted(col, key=lambda p: p[1])
+            med_r = float(np.median([p[2] for p in col]))
+            # 同一个头像上可能叠检多个圆，按直径间距去重
+            dedup = [pts_sorted[0]]
+            for p in pts_sorted[1:]:
+                if p[1] - dedup[-1][1] >= med_r * 1.6:
+                    dedup.append(p)
+            if len(dedup) >= 2:
+                strong.append((sum(p[0] for p in dedup) / len(dedup), dedup))
+        if not strong:
+            return []
+        strong.sort(key=lambda item: item[0])
+        return [(p[0], p[1]) for _x, col in strong[:2] for p in col]
+
     def _detect_comment_avatars_arr(self, arr: np.ndarray) -> list[tuple[int, int]]:
         """在评论面板裁剪图左侧列直接检测圆形头像色块，返回真实圆心（从上到下）。
 
@@ -2005,7 +2060,10 @@ class DouyinWorker:
                               y0 + (ys.start + ys.stop) // 2))
         if len(blobs) <= 2:
             blobs.sort(key=lambda p: p[1])
-            return blobs
+            if len(blobs) >= 2:
+                return blobs
+            hough = DouyinWorker._detect_comment_avatars_hough_arr(arr)
+            return hough or blobs
         # 按 x 聚类成竖列：主评论列 + 缩进回复列最多两列；单块误检（如底部输入框）
         # 不成列，直接丢弃。
         cols: list[list[tuple[int, int]]] = []
@@ -2022,6 +2080,11 @@ class DouyinWorker:
         keep.sort(key=lambda c: sum(p[0] for p in c) / len(c))
         centers = [p for col in keep[:2] for p in col]
         centers.sort(key=lambda p: p[1])
+        # 连通域未形成任何竖列（头像与昵称粘连/尺寸漏检）时，改用 Hough 圆列兜底
+        if not any(len(c) >= 2 for c in cols):
+            hough = DouyinWorker._detect_comment_avatars_hough_arr(arr)
+            if hough:
+                return hough
         return centers
 
     def _wait_for_comments_loaded(self, shot: str) -> str:
@@ -4117,6 +4180,34 @@ class DouyinWorker:
                 return filtered
         return deduped
 
+    def _expand_link_inside_comments(
+        self, shot: str, cx: int, cy: int,
+        avatars: Optional[list[tuple[int, int]]], ox: int,
+    ) -> bool:
+        """动态判定展开链接候选是否真在评论面板内，避免误点左侧视频画面。
+
+        三重动态校验：评论面板左边界、头像列右侧、候选区亮度与面板背景接近
+        （视频画面通常明显更亮/更花），全部随当前窗口布局实时计算。
+        """
+        try:
+            with Image.open(shot) as img:
+                arr = np.asarray(img.convert("RGB"))
+        except Exception:
+            return True  # 测试桩等无全图文件时，交由既有像素/VLM 校验把关
+        h, w = arr.shape[:2]
+        panel_left = self._right_panel_left_x(arr)
+        if panel_left is not None and cx < panel_left:
+            return False
+        if avatars and cx <= max(ax + ox for ax, _ay in avatars):
+            return False
+        y0, y1 = max(0, cy - 20), min(h, cy + 20)
+        x0, x1 = max(0, cx - 20), min(w, cx + 20)
+        if y1 <= y0 or x1 <= x0:
+            return False
+        cand_mean = float(arr[y0:y1, x0:x1].mean())
+        bg_mean = float(arr[y0:y1, max(0, w - 80):w - 10].mean())
+        return cand_mean - bg_mean <= 40
+
     def _try_expand_replies(
         self, shot: str, avatars_key: list[int],
         crop_path: str, ox: int, oy: int,
@@ -4138,6 +4229,7 @@ class DouyinWorker:
             self._failed_expand_ys.setdefault(key, set()).add(self._last_expand[1])
         failed = self._failed_expand_ys.get(key, set())
         cx = cy = None
+        avatars: list[tuple[int, int]] = []
         try:
             with Image.open(crop_path) as img:
                 arr = np.asarray(img.convert("RGB"))
@@ -4183,6 +4275,9 @@ class DouyinWorker:
                     return False
             except Exception:
                 pass
+        if not self._expand_link_inside_comments(shot, cx, cy, avatars, ox):
+            logger.warning("展开链接候选 (%d,%d) 落在评论面板/头像列外，放弃点击", cx, cy)
+            return False
         failed = self._failed_expand_ys.get(key, set())
         if any(abs(cy - fy) <= 25 for fy in failed):
             logger.info("展开链接 (%d,%d) 已判定无效，停止尝试", cx, cy)
