@@ -77,6 +77,9 @@ const DEFAULT_DOUYIN: DouyinConfig = {
   intent_keywords: ['怎么买', '多少钱', '想要', '联系', '价格', '微信'],
   exclude_intent_keywords: ['招聘', '兼职', '同行', '广告', '代发'],
   intent_match_mode: 'any',
+  video_keywords: [],
+  video_exclude_keywords: [],
+  video_match_mode: 'any',
   templates: [
     {
       name: '截流话术1',
@@ -125,6 +128,13 @@ export const useConfigStore = defineStore('config', () => {
           }))
         : DEFAULT_DOUYIN.templates.map((t) => ({ ...t })),
       template_strategy: d.template_strategy === 'random' ? 'random' : 'round_robin',
+      video_keywords: Array.isArray(d.video_keywords)
+        ? d.video_keywords.map((kw) => String(kw))
+        : DEFAULT_DOUYIN.video_keywords.map((kw) => kw),
+      video_exclude_keywords: Array.isArray(d.video_exclude_keywords)
+        ? d.video_exclude_keywords.map((kw) => String(kw))
+        : DEFAULT_DOUYIN.video_exclude_keywords.map((kw) => kw),
+      video_match_mode: d.video_match_mode === 'all' ? 'all' : 'any',
       search_keyword: typeof d.search_keyword === 'string'
         ? d.search_keyword
         : DEFAULT_DOUYIN.search_keyword,

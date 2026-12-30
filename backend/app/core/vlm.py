@@ -106,6 +106,19 @@ _PROMPT_DOUYIN_FIND_CONVERSATION = """分析这张抖音私信会话列表截图
 - 列表里还没有「{target}」时 found 设为 false，center 为 null，不要猜位置
 只返回JSON，不要其他文字。"""
 
+# 视频级前置筛选：读取左下角视频标题与 #话题，不写死屏幕坐标
+_PROMPT_DOUYIN_VIDEO_CAPTION = """分析这张抖音视频页面截图，只读取视频画面左下角的视频标题以及紧随其后的 #话题标签，返回JSON：
+{
+  "title": "左下角视频标题正文",
+  "topics": ["旅游出行", "富游中国"],
+  "text": "标题正文 #旅游出行 #富游中国"
+}
+要求：
+- 只识别左下角视频标题和标题下方的 #话题，忽略顶部搜索框、作者昵称、发布日期、弹幕、画面内字幕、评论文字、右侧悬浮话题和底部弹幕输入框
+- topics 去掉开头的 # 号，只保留话题文字；没有话题时返回空数组
+- text 为标题与话题合并后的完整可检索文本；识别不到时 title/topics/text 均为空
+只返回JSON，不要其他文字。"""
+
 # 识别个人主页顶部的身份信息，用于排除同行/营销号
 _PROMPT_DOUYIN_PROFILE_INFO = """分析这张抖音个人主页截图，只识别顶部个人资料区的身份信息，返回JSON：
 {
@@ -275,6 +288,26 @@ class VLMEngine:
             except (TypeError, ValueError):
                 idx = 0
             result["index"] = idx if 1 <= idx <= count else 0
+        return result
+
+    def recognize_video_caption(self, screenshot_path: str | Path) -> dict:
+        """识别视频左下角标题与 #话题，用于视频级关键词前置筛选。"""
+        if self.mode == "disabled":
+            return {"title": "", "topics": [], "text": "", "error": "VLM disabled"}
+        result = self._call_with_retry(
+            screenshot_path, _PROMPT_DOUYIN_VIDEO_CAPTION, max_width=1600
+        )
+        if isinstance(result, dict) and "error" not in result:
+            title = str(result.get("title") or "").strip()
+            raw_topics = result.get("topics")
+            topics = [
+                str(t).strip().lstrip("#") for t in (raw_topics or [])
+                if str(t).strip().lstrip("#")
+            ] if isinstance(raw_topics, list) else []
+            text = str(result.get("text") or "").strip()
+            if not text:
+                text = " ".join([title] + [f"#{t}" for t in topics]).strip()
+            result.update({"title": title, "topics": topics, "text": text})
         return result
 
     def recognize_douyin_profile_info(

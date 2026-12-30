@@ -3132,3 +3132,52 @@ def test_dynamic_feed_action_column_shifted_left():
     assert w._detect_feed_comment_icon_arr(arr) == (2200, 900)
 
 
+def test_video_caption_keyword_match_and_skip(monkeypatch):
+    """视频标题+#话题不符合关键词时，不打开评论区，直接滑到下一条视频"""
+    w, vlm, browser, _ = make_worker()
+    w.video_keywords = ["本地生活"]
+    w.video_exclude_keywords = ["广告"]
+    w.video_match_mode = "any"
+    assert w._video_caption_match("美国退休高知夫妇 #旅游出行 #富游中国")[0] is False
+    assert w._video_caption_match("周末探店 #本地生活")[0] is True
+    assert w._video_caption_match("探店 #本地生活 #广告")[0] is False
+
+    w.video_match_mode = "all"
+    w.video_keywords = ["旅游", "中国"]
+    assert w._video_caption_match("美国夫妇 #旅游出行 #富游中国")[0] is True
+    assert w._video_caption_match("美国夫妇 #旅游出行")[0] is False
+
+    w.video_keywords = ["本地生活"]
+    w.video_match_mode = "any"
+    monkeypatch.setattr(w, "_classify_pixel_state", lambda s: "feed")
+    vlm.recognize_video_caption.return_value = {
+        "title": "第1集：美国退休高知夫妇初到中国",
+        "topics": ["旅游出行", "富游中国"],
+        "text": "第1集：美国退休高知夫妇初到中国 #旅游出行 #富游中国",
+    }
+    open_calls, scroll_calls = [], []
+    w._action_open_comments = lambda s: open_calls.append(s)
+    w._scroll_feed_to_next_video = lambda: scroll_calls.append(1)
+
+    w._run_real_iteration(1)
+    assert open_calls == []
+    assert scroll_calls == [1]
+    assert w._stats["intent_skipped"] == 1
+
+
+def test_vlm_recognize_video_caption_parses(monkeypatch):
+    """VLM 视频标题识别归一化 #话题并生成可检索文本"""
+    from app.core.vlm import VLMEngine
+
+    engine = object.__new__(VLMEngine)
+    engine.mode = "remote"
+    monkeypatch.setattr(
+        engine, "_call_with_retry",
+        lambda *a, **k: {"title": "美国退休高知夫妇", "topics": ["#旅游出行", "富游中国"]},
+    )
+    data = engine.recognize_video_caption("/tmp/dy.png")
+    assert data["title"] == "美国退休高知夫妇"
+    assert data["topics"] == ["旅游出行", "富游中国"]
+    assert data["text"] == "美国退休高知夫妇 #旅游出行 #富游中国"
+
+

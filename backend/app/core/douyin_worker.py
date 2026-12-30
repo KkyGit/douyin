@@ -85,6 +85,9 @@ _DEFAULT_DOUYIN_CONFIG: dict[str, Any] = {
     "intent_keywords": ["怎么买", "多少钱", "想要", "联系", "价格", "微信"],
     "exclude_intent_keywords": ["招聘", "兼职", "同行", "广告", "代发"],
     "intent_match_mode": "any",
+    "video_keywords": [],
+    "video_exclude_keywords": [],
+    "video_match_mode": "any",
     "templates": [
         {
             "name": "截流话术1",
@@ -206,6 +209,17 @@ class DouyinWorker:
         ).strip().lower()
         if self.intent_match_mode not in ("any", "all"):
             self.intent_match_mode = "any"
+
+        # 视频级前置筛选：按左下角标题 + #话题决定是否打开评论区
+        self.video_keywords = [
+            str(k).strip() for k in (cfg.get("video_keywords") or []) if str(k).strip()
+        ]
+        self.video_exclude_keywords = [
+            str(k).strip() for k in (cfg.get("video_exclude_keywords") or []) if str(k).strip()
+        ]
+        self.video_match_mode = str(cfg.get("video_match_mode", "any") or "any").strip().lower()
+        if self.video_match_mode not in ("any", "all"):
+            self.video_match_mode = "any"
 
         # 话术模板：round_robin 循环 / random 随机，支持 {username}/{comment}/{video}
         self.templates: list[dict[str, str]] = []
@@ -593,6 +607,52 @@ class DouyinWorker:
                 return True, "全部命中"
             return False, ""
         return True, hits[0]
+
+    def _video_caption_match(self, caption_text: str) -> tuple[bool, str]:
+        """按视频左下角标题 + #话题做前置关键词筛选。"""
+        text = str(caption_text or "").casefold()
+        for kw in self.video_exclude_keywords:
+            if kw and kw.casefold() in text:
+                return False, f"视频排除:{kw}"
+        if not self.video_keywords:
+            return True, ""
+        hits = [kw for kw in self.video_keywords if kw and kw.casefold() in text]
+        if not hits:
+            return False, "视频标题/话题未命中关键词"
+        if self.video_match_mode == "all":
+            if len(hits) == len(self.video_keywords):
+                return True, "视频关键词全部命中"
+            return False, "视频标题/话题未全部命中关键词"
+        return True, f"视频命中:{hits[0]}"
+
+    def _passes_video_caption_filter(self, shot: str) -> tuple[bool, str]:
+        """开启视频关键词时，用 VLM 实时读取标题+#话题；识别失败时放行避免卡死。"""
+        if not self.video_keywords and not self.video_exclude_keywords:
+            return True, ""
+        result = self.vlm.recognize_video_caption(shot)
+        if not isinstance(result, dict) or result.get("error"):
+            logger.warning("视频标题/话题识别失败，按不过滤放行: %s", result)
+            return True, ""
+        text = str(result.get("text") or "").strip()
+        if not text:
+            logger.warning("视频标题/话题为空，按不过滤放行")
+            return True, ""
+        ok, reason = self._video_caption_match(text)
+        logger.info("视频标题/话题筛选: text=%s, ok=%s, reason=%s", text[:120], ok, reason)
+        return ok, reason
+
+    def _skip_video_by_caption(self, reason: str) -> None:
+        """视频关键词不符：不打开评论区，直接滑到下一个视频。"""
+        self._bump("intent_skipped")
+        self._bump("total_skipped")
+        self._set_step(f"视频标题/话题未通过（{reason}），滑到下一条视频...")
+        logger.info("视频标题/话题筛选跳过，不打开评论区: %s", reason)
+        self._add_decision("<视频标题筛选>", "skipped", reason)
+        self._note_no_progress()
+        self._scroll_feed_to_next_video()
+        self._video_index += 1
+        self._video_processed_count = 0
+        self._comments_cache = None
 
     @staticmethod
     def _parse_profile_count(value: Any) -> Optional[int]:
@@ -1514,6 +1574,10 @@ class DouyinWorker:
                 self._feed_back_to_profile = False
                 self._action_return_to_profile_only(shot)
             else:
+                ok, reason = self._passes_video_caption_filter(shot)
+                if not ok:
+                    self._skip_video_by_caption(reason)
+                    return
                 self._action_open_comments(shot)
         elif state == S_COMMENTS:
             self._action_pick_commenter(shot)
@@ -3670,6 +3734,23 @@ class DouyinWorker:
         cropped.save(path)
         return path, box[0], box[1]
 
+    def _scroll_feed_to_next_video(self) -> None:
+        """按当前窗口矩形在视频流区域下滑到下一条视频（无写死屏幕坐标）。"""
+        if not self.dry_run:
+            self.browser.bring_douyin_to_front(throttle=self.front_throttle)
+        rect = self.browser.get_douyin_window_rect()
+        if rect:
+            cx = rect[0] + int((rect[2] - rect[0]) * 0.45)
+            cy = rect[1] + int((rect[3] - rect[1]) * 0.50)
+            self.action.move_to(cx, cy, description="移到视频流准备切换")
+        else:
+            logger.warning("未取到抖音窗口位置，按当前鼠标位置滚动切视频")
+        self.action.scroll_down(
+            clicks=max(1, int(self.next_video_scroll_clicks)),
+            description="切换下一个视频",
+        )
+        self._wait("after_next_video")
+
     def _switch_to_next_video(self) -> None:
         """comments：本视频达到上限后，关闭评论 → 下滑视频流 → 重新打开评论。"""
         self._set_step(
@@ -3681,20 +3762,7 @@ class DouyinWorker:
         self._wait("after_click")
 
         # 2. 在视频流区域下滑到下一条视频
-        if not self.dry_run:
-            self.browser.bring_douyin_to_front(throttle=self.front_throttle)
-        rect = self.browser.get_douyin_window_rect()
-        if rect:
-            cx = rect[0] + int((rect[2] - rect[0]) * 0.45)
-            cy = rect[1] + int((rect[3] - rect[1]) * 0.50)
-            self.action.move_to(cx, cy, description="移到视频流准备切换")
-        else:
-            logger.warning("未取到抖音窗口位置，按当前鼠标位置滚动切视频")
-        self.action.scroll_down(
-            clicks=self.next_video_scroll_clicks,
-            description="切换下一个视频",
-        )
-        self._wait("after_next_video")
+        self._scroll_feed_to_next_video()
 
         # 3. 重置本视频计数与评论缓存，再打开新视频的评论区
         self._video_index += 1

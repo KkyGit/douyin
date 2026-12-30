@@ -137,6 +137,8 @@
 - **[配置] 搜索关键词初始置空**：后端 `default.yaml` 与 `_DEFAULT_DOUYIN_CONFIG`、前端 `stores/config.ts` 及 Monitor/Dashboard fallback 均不再预填「单身奶爸」，启动后默认从当前视频页直接点评论开始；需要搜索时再手动输入关键词。配置页 placeholder 改为「留空则不检索」。
   涉及：`backend/config/default.yaml` `backend/app/core/douyin_worker.py` `frontend/src/stores/config.ts` `frontend/src/views/Monitor.vue` `frontend/src/views/Dashboard.vue` `frontend/src/views/Config.vue`
 - **[脚本] macOS 双击启动辅助脚本**：新增 `start_backend_mac.command`、`start_frontend_mac.command`，供桌面「启动抖音截流服务.command」通过 `open` 各自打开独立终端常驻运行；前端固定使用 Homebrew Node，后端沿用 `.env.local`。避免 `nohup` 在同组进程回收时退出。
+- **[筛选] 视频标题 + #话题前置关键词筛选**：新增独立配置 `video_keywords` / `video_exclude_keywords` / `video_match_mode`（any/all，留空不过滤）。进入 `feed` 打开评论区前，用 VLM 整图实时识别左下角标题与 #话题（不写死坐标、不裁剪固定区域）；不符合包含/排除条件时**不打开评论区**，按当前窗口矩形滑到下一条视频。识别失败按不过滤放行避免网络卡死。配置页新增「视频标题 / 话题前置筛选」编辑区。
+  涉及：`core/vlm.py`(_PROMPT_DOUYIN_VIDEO_CAPTION/recognize_video_caption) `core/douyin_worker.py`(_video_caption_match/_passes_video_caption_filter/_skip_video_by_caption/_scroll_feed_to_next_video/_run_real_iteration) `backend/config/default.yaml` `frontend/src/views/Config.vue` `frontend/src/stores/config.ts` `frontend/src/api/types.ts` `tests/test_douyin_worker.py`(新增 2 例，全量 137 passed)
 
 ## v3.3.26 (2026-08-27)
 

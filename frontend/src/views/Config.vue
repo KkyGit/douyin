@@ -66,6 +66,27 @@ function removeExcludeKeyword(index: number) {
   d.value?.exclude_intent_keywords.splice(index, 1)
 }
 
+const videoKeywordInput = ref('')
+const videoExcludeKeywordInput = ref('')
+
+function addVideoKeyword() {
+  if (!d.value) return
+  videoKeywordInput.value = addKeyword(d.value.video_keywords, videoKeywordInput.value)
+}
+
+function addVideoExcludeKeyword() {
+  if (!d.value) return
+  videoExcludeKeywordInput.value = addKeyword(d.value.video_exclude_keywords, videoExcludeKeywordInput.value)
+}
+
+function removeVideoKeyword(index: number) {
+  d.value?.video_keywords.splice(index, 1)
+}
+
+function removeVideoExcludeKeyword(index: number) {
+  d.value?.video_exclude_keywords.splice(index, 1)
+}
+
 function addTemplate() {
   const template: MessageTemplate = { name: '', text: '' }
   d.value?.templates.push(template)
@@ -219,6 +240,54 @@ onMounted(() => {
               <span class="param-hint">多条话术时按此策略选取</span>
             </el-form-item>
 
+          </el-form>
+        </el-collapse-item>
+
+        <!-- 视频标题 + #话题 前置筛选 -->
+        <el-collapse-item name="video">
+          <template #title>
+            <div class="clp-title">
+              <span class="clp-main">视频标题 / 话题前置筛选</span>
+              <span class="clp-sub">不符合直接滑到下一条，不打开评论区</span>
+            </div>
+          </template>
+          <el-alert type="info" :closable="false" class="profile-alert">
+            实时识别视频左下角标题与 #话题，不写死坐标；留空不做视频级过滤。识别失败时放行，避免网络问题卡住。
+          </el-alert>
+          <el-form label-width="120px" class="param-form intercept-form">
+            <el-form-item label="视频包含词">
+              <div class="keyword-editor">
+                <div class="keyword-tags">
+                  <el-tag v-for="(kw, idx) in d.video_keywords" :key="`vkw-${idx}-${kw}`" closable disable-transitions @close="removeVideoKeyword(idx)">{{ kw }}</el-tag>
+                  <span v-if="!d.video_keywords.length" class="keyword-empty">暂无视频关键词</span>
+                </div>
+                <div class="keyword-input-row">
+                  <el-input v-model="videoKeywordInput" placeholder="输入标题或话题关键词，回车添加" @keyup.enter="addVideoKeyword" />
+                  <el-button @click="addVideoKeyword">添加</el-button>
+                </div>
+                <span class="param-hint">标题 + #话题 命中任一/全部才打开评论区，留空不过滤</span>
+              </div>
+            </el-form-item>
+            <el-form-item label="视频排除词">
+              <div class="keyword-editor">
+                <div class="keyword-tags">
+                  <el-tag v-for="(kw, idx) in d.video_exclude_keywords" :key="`vex-${idx}-${kw}`" type="warning" closable disable-transitions @close="removeVideoExcludeKeyword(idx)">{{ kw }}</el-tag>
+                  <span v-if="!d.video_exclude_keywords.length" class="keyword-empty">暂无视频排除词</span>
+                </div>
+                <div class="keyword-input-row">
+                  <el-input v-model="videoExcludeKeywordInput" placeholder="命中任一直接跳过该视频" @keyup.enter="addVideoExcludeKeyword" />
+                  <el-button @click="addVideoExcludeKeyword">添加</el-button>
+                </div>
+                <span class="param-hint">命中任一直接滑到下一条视频</span>
+              </div>
+            </el-form-item>
+            <el-form-item label="匹配模式">
+              <el-radio-group v-model="d.video_match_mode">
+                <el-radio value="any">命中任一</el-radio>
+                <el-radio value="all">命中全部</el-radio>
+              </el-radio-group>
+              <span class="param-hint">视频包含词为空时该选项不生效</span>
+            </el-form-item>
           </el-form>
         </el-collapse-item>
 

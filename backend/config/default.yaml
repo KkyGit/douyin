@@ -26,6 +26,9 @@ douyin:
   intent_keywords: []
   exclude_intent_keywords: []
   intent_match_mode: any
+  video_keywords: []
+  video_exclude_keywords: []
+  video_match_mode: any
   templates:
   - name: 截流话术1
     text: 你好
