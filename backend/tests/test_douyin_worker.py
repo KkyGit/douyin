@@ -3404,6 +3404,18 @@ def test_action_send_dm_reopen_dismisses_profile_popup_menu(monkeypatch):
     td.cleanup()
 
 
+def test_panel_left_rejects_false_gray_bar_above_bright_video():
+    """视频顶部同色灰横条不能冒充消息搜索条，须采信贯穿全高的亮度跃降边界"""
+    import numpy as np
+
+    arr = np.full((1674, 3024, 3), (170, 160, 140), dtype=np.uint8)  # 亮视频
+    arr[:, 2118:] = (24, 26, 36)  # 暗评论面板，左边界在 0.70w
+    arr[126:168, 1512:2008] = (67, 70, 78)  # 与消息搜索条同色的顶部灰横条
+    w, *_ = make_worker()
+    left = w._right_panel_left_x(arr)
+    assert left is not None and 2050 <= left <= 2150, left
+
+
 def test_hough_avatar_fallback_when_components_merge_with_text():
     """头像与昵称粘连导致连通域漏检时，Hough 圆列兜底检出真实头像列"""
     import numpy as np
@@ -3446,8 +3458,8 @@ def test_expand_link_guard_rejects_video_click():
 
     w, _vlm, _browser, _ = make_worker()
     avatars = [(83, 440), (83, 760), (83, 1130)]  # 裁剪坐标，ox=2125
-    assert w._expand_link_inside_comments(shot, 2442, 663, avatars, 2125) is True
-    assert w._expand_link_inside_comments(shot, 2094, 530, avatars, 2125) is False
+    assert w._inside_comments_panel(shot, 2442, 663, avatars, 2125) is True
+    assert w._inside_comments_panel(shot, 2094, 530, avatars, 2125) is False
     td.cleanup()
 
 

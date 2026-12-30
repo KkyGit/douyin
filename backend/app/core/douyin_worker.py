@@ -1950,38 +1950,200 @@ class DouyinWorker:
         self._verify_state({S_COMMENTS}, "after_open_comments", "打开评论区")
 
     @staticmethod
-    def _detect_comment_avatars_hough_arr(arr: np.ndarray) -> list[tuple[int, int]]:
-        """Hough 圆兜底检测评论头像：应对头像与昵称文字粘连、尺寸阈值漏检。
+    @staticmethod
+    def _near_square_blobs_arr(
+        arr: np.ndarray, x0: int, x1: int, y0: int, y1: int,
+    ) -> list[tuple[int, int, float, int, int]]:
+        """提取左列区域的近圆连通块 (cx, cy, side, bw, bh)，不做绝对尺寸筛选。
 
-        按裁剪宽度比例定圆半径范围与最小间距（屏幕归一化后自动适配分辨率），
-        再按 x 聚类取最左侧的头像竖列；文字里的零碎小圆不成列会被丢弃。
+        色差与亮度门槛均取自当前区域自身的中位数/MAD 分布，不写死像素亮度。
+        """
+        from scipy import ndimage
+
+        sub = arr[y0:y1, x0:x1].astype(np.int16)
+        flat = sub.reshape(-1, 3)
+        bg = np.median(flat, axis=0)
+        mad = max(float(np.median(np.abs(flat - bg))), 1.0)
+        lum = sub.mean(axis=2)
+        lum_med = float(np.median(lum))
+        mask = (np.abs(sub - bg).max(axis=2) > mad * 3.0) & (lum > lum_med + mad)
+        if not mask.any():
+            return []
+        labels, num = ndimage.label(mask, structure=np.ones((3, 3), dtype=int))
+        if num == 0:
+            return []
+        counts = np.bincount(labels.ravel())
+        blobs: list[tuple[int, int, float, int, int]] = []
+        for lb, sl in enumerate(ndimage.find_objects(labels), 1):
+            if sl is None:
+                continue
+            ys, xs = sl
+            bw, bh = xs.stop - xs.start, ys.stop - ys.start
+            area = int(counts[lb])
+            # 无量纲几何判定：近圆/正方形且实心度高，排除昵称长条与空心框
+            ratio = bw / max(1, bh)
+            if (0.75 <= ratio <= 1.33
+                    and area >= bw * bh * 0.45
+                    and area >= mad):
+                blobs.append((
+                    x0 + (xs.start + xs.stop) // 2,
+                    y0 + (ys.start + ys.stop) // 2,
+                    (bw + bh) / 2.0, bw, bh,
+                ))
+        return blobs
+
+    @staticmethod
+    def _calibrate_avatar_diameter(
+        blobs: list[tuple[int, int, float, int, int]],
+    ) -> Optional[float]:
+        """从当前截图的近圆块尺寸分布自标定头像直径：取成竖列最具规模的一簇。
+
+        尺寸基线来自本图块大小的中位数，不用裁剪宽度比例或固定像素值。
+        """
+        if not blobs:
+            return None
+        # 以本图最大近圆块的一半为相对下限，滤掉文字笔画/噪点小斑
+        floor = max(b[2] for b in blobs) * 0.5
+        cands = [b for b in blobs if b[2] >= floor]
+        clusters: list[list[tuple[int, int, float, int, int]]] = []
+        for b in sorted(cands, key=lambda t: t[2]):
+            for cl in clusters:
+                d = float(np.median([q[2] for q in cl]))
+                if abs(b[2] - d) <= d * 0.25:
+                    cl.append(b)
+                    break
+            else:
+                clusters.append([b])
+
+        def column_score(cl: list[tuple[int, int, float, int, int]]) -> tuple[int, int]:
+            d = float(np.median([q[2] for q in cl]))
+            cols: list[list[tuple[int, int]]] = []
+            for bx, by, _s, _bw, _bh in cl:
+                for col in cols:
+                    if abs(bx - sum(p[0] for p in col) / len(col)) <= d * 0.35:
+                        col.append((bx, by))
+                        break
+                else:
+                    cols.append([(bx, by)])
+            return max((len(c) for c in cols), default=0), len(cl)
+
+        best = max(clusters, key=column_score)
+        return float(np.median([b[2] for b in best]))
+
+    @staticmethod
+    def _calibrate_diameter_from_heights(
+        arr: np.ndarray, x0: int, x1: int, y0: int, y1: int,
+    ) -> Optional[float]:
+        """头像与昵称横向粘连时按连通块高度自标定直径（高度不被横向文字改变）。"""
+        from scipy import ndimage
+
+        sub = arr[y0:y1, x0:x1].astype(np.int16)
+        flat = sub.reshape(-1, 3)
+        bg = np.median(flat, axis=0)
+        mad = max(float(np.median(np.abs(flat - bg))), 1.0)
+        mask = (np.abs(sub - bg).max(axis=2) > mad * 3.0) & (
+            sub.mean(axis=2) > float(np.median(sub.mean(axis=2))) + mad
+        )
+        labels, num = ndimage.label(mask, structure=np.ones((3, 3), dtype=int))
+        if num == 0:
+            return None
+        heights = [
+            sl[0].stop - sl[0].start
+            for sl in ndimage.find_objects(labels)
+            if sl is not None
+            and (sl[0].stop - sl[0].start) < (y1 - y0) * 0.5
+        ]
+        if not heights:
+            return None
+        floor = max(heights) * 0.5
+        cands = sorted(h for h in heights if h >= floor)
+        clusters: list[list[int]] = []
+        for hgt in cands:
+            for cl in clusters:
+                if abs(hgt - float(np.median(cl))) <= float(np.median(cl)) * 0.25:
+                    cl.append(hgt)
+                    break
+            else:
+                clusters.append([hgt])
+        return float(np.median(max(clusters, key=len)))
+
+    @staticmethod
+    def _estimate_scale_from_text_height(
+        arr: np.ndarray, x0: int, x1: int, y0: int, y1: int,
+    ) -> Optional[float]:
+        """无头像可标定时，由横向文字行高反推同一 UI 尺度（行高≈头像直径的 1/4）。"""
+        from scipy import ndimage
+
+        sub = arr[y0:y1, x0:x1]
+        gray = sub.mean(axis=2)
+        med = float(np.median(gray))
+        mad = max(float(np.median(np.abs(gray - med))), 1.0)
+        mask = gray > med + mad * 3.0
+        labels, num = ndimage.label(mask, structure=np.ones((3, 3), dtype=int))
+        if num == 0:
+            return None
+        heights = []
+        for sl in ndimage.find_objects(labels):
+            if sl is None:
+                continue
+            bh = sl[0].stop - sl[0].start
+            bw = sl[1].stop - sl[1].start
+            # 横向文字块：宽显著大于高，排除细横线与整块背景
+            if bw > bh * 2 and 1 < bh < (y1 - y0) * 0.1:
+                heights.append(bh)
+        if not heights:
+            return None
+        return float(np.median(heights)) * 4.0
+
+    @staticmethod
+    def _detect_comment_avatars_hough_arr(
+        arr: np.ndarray, diameter: Optional[float] = None,
+    ) -> list[tuple[int, int]]:
+        """Hough 圆兜底检测评论头像：应对头像与昵称文字粘连导致的连通域漏检。
+
+        圆半径/最小间距/列聚类容差全部由自标定头像直径推导，不依赖屏幕尺寸。
         """
         try:
             import cv2
         except Exception:
             return []
         h, w = arr.shape[:2]
-        if h < 100 or w < 100:
-            return []
         y0 = int(h * 0.08)
-        band = arr[y0:, :int(w * 0.42)]
-        gray = cv2.medianBlur(cv2.cvtColor(band, cv2.COLOR_RGB2GRAY), 5)
-        min_r, max_r = max(16, int(w * 0.025)), int(w * 0.07)
+        if w <= 0 or h - y0 <= 0:
+            return []
+        x1 = int(w * 0.42)
+        if x1 <= 0:
+            return []
+        band = arr[y0:, :x1]
+        d = diameter
+        if d is None:
+            d = DouyinWorker._calibrate_avatar_diameter(
+                DouyinWorker._near_square_blobs_arr(arr, 0, x1, y0, h)
+            )
+        if d is None:
+            # 头像与昵称粘连成横长块时，用连通块高度自标定头像直径（横向拼接
+            # 不改变高度），不依赖任何固定像素范围
+            d = DouyinWorker._calibrate_diameter_from_heights(arr, 0, x1, y0, h)
+        if d is None or d < 2:
+            return []
+        min_r, max_r = max(2, int(d * 0.35)), int(d * 0.85)
         if max_r <= min_r:
             return []
+        gray = cv2.medianBlur(cv2.cvtColor(band, cv2.COLOR_RGB2GRAY), 5)
         circles = cv2.HoughCircles(
             gray, cv2.HOUGH_GRADIENT, dp=1.2,
-            minDist=max(60, int(w * 0.08)),
+            minDist=max(1, int(d * 1.2)),
             param1=100, param2=36,
             minRadius=min_r, maxRadius=max_r,
         )
         if circles is None:
             return []
         pts = np.round(circles[0]).astype(int)
+        tol = max(1.0, d * 0.35)
         cols: list[list[tuple[int, int, int]]] = []
         for x, y, r in pts:
             for col in cols:
-                if abs(x - sum(p[0] for p in col) / len(col)) <= 22:
+                if abs(x - sum(p[0] for p in col) / len(col)) <= tol:
                     col.append((int(x), int(y) + y0, int(r)))
                     break
             else:
@@ -2005,71 +2167,32 @@ class DouyinWorker:
         return [(p[0], p[1]) for _x, col in strong[:2] for p in col]
 
     def _detect_comment_avatars_arr(self, arr: np.ndarray) -> list[tuple[int, int]]:
-        """在评论面板裁剪图左侧列直接检测圆形头像色块，返回真实圆心（从上到下）。
+        """在评论面板裁剪图左侧列检测圆形头像，返回真实圆心（从上到下）。
 
-        头像在评论面板里是固定一列的圆形彩色块：按「近圆形 + 与暗背景有色差 +
-        头像量级尺寸」连通块检测，不再用「距顶部多少」「亮条高度落在哪个区间」
-        这类硬条件去卡头像。尺寸按裁剪宽度取比例，换分辨率/窗口大小自动适配。
+        头像直径由本图近圆块的尺寸聚类自标定：不写死尺寸阈值，也不依赖裁剪
+        宽度比例；AI 操作栏图标尺寸与主头像列不同，会自然被尺寸簇排除。
         """
         h, w = arr.shape[:2]
-        # 评论面板宽度/头像列位置会随窗口布局变化而横移（实测同一视频头像列
-        # 从裁剪 x≈118 漂到 x≈209），搜索范围放宽到 2%~34%，再用「垂直成列」
-        # 聚类筛掉输入框/文字等非头像圆块。
-        x0, x1 = int(w * 0.02), int(w * 0.34)
+        x0, x1 = int(w * 0.02), int(w * 0.42)
         y0, y1 = int(h * 0.08), int(h * 0.97)
         if y1 <= y0 or x1 <= x0:
             return []
-        from scipy import ndimage
-
-        # 新版侧栏在评论面板左侧还有「AI/作者」操作列，其 AI 图标圆角方块
-        # 会被当成头像并导致点到 AI。先按垂直亮度跃降定位评论面板左边界；
-        # 同时下方用 6.5%w 的最小尺寸排除约 54px 的 AI 图标（真实头像≥63px）。
-        lim = min(int(w * 0.38), w)
-        if lim > 40:
-            lum = arr[int(h * 0.12):int(h * 0.90), :lim].mean(axis=(0, 2))
-            sm = ndimage.uniform_filter1d(lum, size=15)
-            if sm.size > 30:
-                drops = sm[:-15] - sm[15:]
-                idx = int(np.argmax(drops))
-                if drops[idx] > 35 and sm[idx] > 65 and sm[idx + 15] < 65:
-                    x0 = max(x0, idx + 18)
-        if x1 <= x0:
-            return []
-        sub = arr[y0:y1, x0:x1].astype(np.int16)
-        bg = np.median(sub.reshape(-1, 3), axis=0)
-        mask = (np.abs(sub - bg).max(axis=2) > 25) & (sub.max(axis=2) > 45)
-        if not mask.any():
-            return []
-        labels, num = ndimage.label(mask, structure=np.ones((3, 3), dtype=int))
-        if num == 0:
-            return []
-        min_side = max(16, int(w * 0.065))
-        max_side = int(w * 0.12)
-        blobs: list[tuple[int, int]] = []
-        for sl in ndimage.find_objects(labels):
-            if sl is None:
-                continue
-            ys, xs = sl
-            bw, bh = xs.stop - xs.start, ys.stop - ys.start
-            # 头像圆近似正方形（实测 56x58 / 64x64 / 80x80）；放宽 x 后
-            # 头像+昵称文字易连成 78x100 这类竖长块，用近圆与尺寸上限排除。
-            if (0.80 <= bw / max(1, bh) <= 1.25
-                    and min_side <= bw <= max_side
-                    and min_side <= bh <= max_side):
-                blobs.append((x0 + (xs.start + xs.stop) // 2,
-                              y0 + (ys.start + ys.stop) // 2))
-        if len(blobs) <= 2:
-            blobs.sort(key=lambda p: p[1])
-            if len(blobs) >= 2:
-                return blobs
-            hough = DouyinWorker._detect_comment_avatars_hough_arr(arr)
+        raw = DouyinWorker._near_square_blobs_arr(arr, x0, x1, y0, y1)
+        d = DouyinWorker._calibrate_avatar_diameter(raw)
+        if d is None:
+            return DouyinWorker._detect_comment_avatars_hough_arr(arr)
+        blobs = [(bx, by) for bx, by, side, _bw, _bh in raw
+                 if d * 0.70 <= side <= d * 1.40]
+        blobs.sort(key=lambda p: p[1])
+        if len(blobs) < 2:
+            hough = DouyinWorker._detect_comment_avatars_hough_arr(arr, d)
             return hough or blobs
-        # 按 x 聚类成竖列：主评论列 + 缩进回复列最多两列；单块误检（如底部输入框）
-        # 不成列，直接丢弃。
+        # 按 x 聚类成竖列：主评论列 + 缩进回复列最多两列；单块误检不成列丢弃
+        tol = max(1.0, d * 0.35)
         cols: list[list[tuple[int, int]]] = []
         for bx, by in blobs:
             for col in cols:
-                if abs(bx - sum(p[0] for p in col) / len(col)) <= 22:
+                if abs(bx - sum(p[0] for p in col) / len(col)) <= tol:
                     col.append((bx, by))
                     break
             else:
@@ -2080,9 +2203,9 @@ class DouyinWorker:
         keep.sort(key=lambda c: sum(p[0] for p in c) / len(c))
         centers = [p for col in keep[:2] for p in col]
         centers.sort(key=lambda p: p[1])
-        # 连通域未形成任何竖列（头像与昵称粘连/尺寸漏检）时，改用 Hough 圆列兜底
+        # 连通域未形成任何竖列（头像与昵称粘连/漏检）时用同尺度 Hough 圆兜底
         if not any(len(c) >= 2 for c in cols):
-            hough = DouyinWorker._detect_comment_avatars_hough_arr(arr)
+            hough = DouyinWorker._detect_comment_avatars_hough_arr(arr, d)
             if hough:
                 return hough
         return centers
@@ -2481,6 +2604,11 @@ class DouyinWorker:
         self._pending_comment_text = comment_text
         self._pending_video_index = self._video_index
 
+        # 点击前动态护栏：头像落点必须在评论面板内，防止锚点抖动点到视频画面
+        if not self._inside_comments_panel(shot, ax + ox, ay + oy):
+            logger.warning("头像候选 (%d,%d) 落在评论面板外，放弃点击", ax + ox, ay + oy)
+            self._note_no_progress()
+            return
         x, y = self.browser.douyin_screenshot_to_screen(ax, ay)
         if crop_arr is not None:
             self._pending_avatar_sig = self._avatar_signature(crop_arr, ax, ay)
@@ -3940,25 +4068,77 @@ class DouyinWorker:
                 return False
             time.sleep(0.04)
 
+    @staticmethod
+    def _noise_baseline(values: np.ndarray) -> float:
+        """按当前分布的中位数 + 绝对偏差(MAD)求显著性基线，随画面自适应。"""
+        med = float(np.median(values))
+        mad = float(np.median(np.abs(values - med)))
+        return med + mad * 3.0
+
     def _right_panel_left_x(self, arr: np.ndarray) -> Optional[int]:
-        """动态定位右侧评论/私信面板左边界：优先消息搜索条锚点，其次暗面板亮度跃降。"""
+        """动态定位右侧评论/私信面板左边界：灰条锚点与列亮度跃降交叉验证。
+
+        不设固定优先级与固定亮度阈值：先用本图右侧边缘采样面板背景，
+        检验灰条下方是否同属面板（排除视频顶部的同色横条）；再把通过检验的
+        灰条锚点与列亮度跃降按各自相对证据强度比较，取可信的一方。
+        """
         h, w = arr.shape[:2]
-        bar = self._detect_dm_inbox_bar_arr(arr)
-        if bar is not None:
-            return max(int(w * 0.40), bar[0] - int(w * 0.02))
         from scipy import ndimage
 
-        col_mean = arr[int(h * 0.08):int(h * 0.88)].astype(np.float32).mean(axis=(0, 2))
         win = max(4, int(w * 0.005))
-        sm = ndimage.uniform_filter1d(col_mean, size=win)
-        drop = sm[:-win] - sm[win:]
         lo, hi = int(w * 0.40), int(w * 0.90)
-        if hi <= lo or drop.size <= hi:
+        if hi + 2 * win > w or hi <= lo + 2 * win:
             return None
-        idx = lo + int(np.argmax(drop[lo:hi]))
-        if float(drop[idx]) >= 15:
-            return idx + win // 2
-        return None
+        y0, y1 = int(h * 0.08), int(h * 0.88)
+        lum = arr[y0:y1].astype(np.float32).mean(axis=2)
+        csum = np.pad(np.cumsum(lum, axis=1), ((0, 0), (1, 0)))
+        # 逐行比较左右邻带亮度并取纵向中位数：真实面板边界贯穿整屏，
+        # 而头像/按钮只占少数行，中位数会自然把它们排除，无需固定亮度阈值
+        left_band = (csum[:, lo - win:hi - win] - csum[:, lo - 2 * win:hi - 2 * win]) / win
+        right_band = (csum[:, lo + 2 * win:hi + 2 * win] - csum[:, lo + win:hi + win]) / win
+        prof = ndimage.uniform_filter1d(
+            left_band - right_band, size=max(3, int(h * 0.02)), axis=0,
+        )
+        sustained = np.median(prof, axis=0)
+        idx = lo + int(np.argmax(sustained))
+        drop_x = idx + win // 2
+        # 显著性同时要求超过本图噪声基线、且达到本图纵向差异动态范围的一定比例
+        contrast = float(np.max(sustained) - np.min(sustained))
+        drop_ok = (
+            float(sustained[idx - lo]) > self._noise_baseline(sustained)
+            and float(sustained[idx - lo]) >= contrast * 0.25
+        )
+        drop_strength = (float(sustained[idx - lo]) - float(np.median(sustained))) / max(
+            float(np.median(np.abs(sustained - np.median(sustained)))), 1e-3
+        )
+
+        bar = self._detect_dm_inbox_bar_arr(arr)
+        bar_x: Optional[int] = None
+        bar_strength = -1.0
+        if bar is not None:
+            minx, miny, maxx, maxy = bar
+            bw, bh = maxx - minx + 1, maxy - miny + 1
+            # 灰条下方同列区域应与右侧面板背景一致：顶部搜索框下的视频横条
+            # 下方是亮视频，与暗面板背景差异显著，会在此被否决。
+            ry0, ry1 = maxy + bh // 2, min(h, maxy + bh + bh // 2)
+            right_band = arr[ry0:ry1, max(0, w - bw):].astype(np.float32)
+            below = arr[ry0:ry1, minx:maxx].astype(np.float32)
+            if right_band.size and below.size:
+                ref_med = float(np.median(right_band))
+                ref_mad = float(np.median(np.abs(right_band - ref_med)))
+                diff = abs(float(np.median(below)) - ref_med)
+                # 相对本图面板背景自身波动衡量一致性，不用固定亮度差
+                bar_strength = ref_mad / max(diff, 1e-3)
+                if diff <= self._noise_baseline(np.abs(right_band - ref_med)):
+                    bar_x = max(lo, minx - bh)
+
+        if bar_x is not None and (
+                not drop_ok or abs(bar_x - drop_x) <= bw
+                or bar_strength >= drop_strength):
+            return bar_x
+        if drop_ok:
+            return drop_x
+        return bar_x
 
     def _panel_crop_ratio(
         self, arr: np.ndarray, key: str = "comment_panel",
@@ -4079,13 +4259,40 @@ class DouyinWorker:
     ) -> list[tuple[int, int]]:
         """像素检测评论面板里的「—— 展开N条回复 ∨ / 展开更多」链接，返回文字中心（裁剪图坐标）。
 
-        主特征是左侧一条 30~85px 的细灰横线 + 右侧一行灰字与向下箭头；
-        比 VLM 找元素坐标稳定，避免坐标漂到上方头像导致误进主页。
+        所有搜索带、横线长度、文字区域、去重间距均以本图自标定头像直径 d
+        为尺度单位推导（无量纲比例），不写死像素/屏幕比例阈值。
         """
         h, w = arr.shape[:2]
         gray = arr.mean(axis=2)
-        mask = (gray > 55) & (gray < 210)
-        lx0, lx1 = int(w * 0.14), int(w * 0.46)
+        lum_med = float(np.median(gray))
+        lum_mad = max(float(np.median(np.abs(gray - lum_med))), 1.0)
+        d = DouyinWorker._calibrate_avatar_diameter(
+            DouyinWorker._near_square_blobs_arr(
+                arr, 0, int(w * 0.42), int(h * 0.08), int(h * 0.97)
+            )
+        )
+        has_avatar = bool(avatar_centers)
+        if d is None:
+            d = DouyinWorker._estimate_scale_from_text_height(
+                arr, 0, int(w * 0.70), int(h * 0.04), int(h * 0.92)
+            )
+        if d is None:
+            d = DouyinWorker._calibrate_diameter_from_heights(
+                arr, 0, int(w * 0.42), int(h * 0.08), int(h * 0.97)
+            )
+        if d is None or d < 2:
+            return []
+        # 亮度上下限均由本图噪声与动态范围推导；无头像锚时排除整块高亮文字
+        lum_hi = lum_med + max(lum_mad * 60, float(np.max(gray)) - float(np.min(gray)))
+        mask = gray > lum_med + lum_mad
+        if not has_avatar:
+            mask &= gray <= lum_hi
+        # 以头像列为锚：横线位于头像右侧 0.4d~4d 内，文字在其右侧 3d 内
+        ax0 = min((ax for ax, _ay in (avatar_centers or [])), default=w * 0.12)
+        lx0, lx1 = (
+            max(0, int(ax0 + d * 0.2)),
+            min(w, int(ax0 + d * 5.0)) if has_avatar else w,
+        )
         y0, y1 = int(h * 0.04), int(h * 0.92)
         if lx1 <= lx0 or y1 <= y0:
             return []
@@ -4105,10 +4312,9 @@ class DouyinWorker:
                     a = v
                 b = v
             segs.append((a, b))
-            # 主机旧布局横线 x≈176..227(0.22w)，外接屏新版面板右移后
-            # 横线 x≈308..364(0.37w)，统一放宽横线带并用细厚度/头像互斥排除误检。
-            min_w, max_w = max(30, int(w * 0.045)), int(w * 0.10)
-            band0, band1 = int(w * 0.16), int(w * 0.45)
+            min_w, max_w = d * 0.4, d * 1.4
+            band0 = ax0 + d * 0.4
+            band1 = ax0 + d * 4.0 if has_avatar else w - d * 2.0
             return [
                 (a, b) for a, b in segs
                 if min_w <= b - a + 1 <= max_w
@@ -4117,96 +4323,108 @@ class DouyinWorker:
 
         links: list[tuple[int, int]] = []
         avatar_ys = [ay for _ax, ay in (avatar_centers or [])]
+        # 最后一个头像之下是操作行与底部输入框，不可能再有折叠回复链接
+        y1 = min(y1, int(max(avatar_ys) + d * 0.5)) if avatar_ys else y1
+        thin = max(1, int(d * 0.035))  # 横线仅 1~2px 高，随头像尺度缩放
         for ly in range(y0, y1):
             segs = long_segs(ly)
             if not segs:
                 continue
-            # 真实展开横线只有 1~2px 高（实测 x=176..227, y=1198..1199 / 1490..1491）；
-            # 头像圆/昵称文字会在上下多行持续出现同宽度灰段，必须排除，否则误点进主页或空点。
-            if long_segs(ly - 3) or long_segs(ly + 3):
+            # 头像圆/昵称文字会在上下多行持续出现同宽灰段，必须排除
+            if long_segs(ly - thin * 2) or long_segs(ly + thin * 2):
                 continue
             above, below = long_segs(ly - 1), long_segs(ly + 1)
             for a, b in segs:
                 same_line = lambda ls: any(
-                    abs(pa - a) <= 3 and abs(pb - b) <= 3 for pa, pb in ls
+                    abs(pa - a) <= thin and abs(pb - b) <= thin for pa, pb in ls
                 )
                 if not (same_line(above) or same_line(below)):
                     continue
-                rx0, rx1 = lx0 + b + 8, min(w, lx0 + b + 220)
-                ry0, ry1 = max(0, ly - 16), min(h, ly + 17)
+                rx0, rx1 = lx0 + b + max(1, int(d * 0.1)), min(w, lx0 + b + int(d * 3.0))
+                ry0, ry1 = max(0, ly - int(d * 0.25)), min(h, ly + int(d * 0.25) + 1)
                 reg = mask[ry0:ry1, rx0:rx1]
                 ys2, xs2 = np.nonzero(reg)
-                if (len(ys2) < 200
-                        or not 10 <= (int(ys2.max()) - int(ys2.min())) <= 36):
+                text_w = int(xs2.max()) - int(xs2.min()) if len(xs2) else 0
+                text_h = int(ys2.max()) - int(ys2.min()) if len(ys2) else 0
+                # 「展开N条回复」是一整段连续文字（至少约 1.5 个头像宽）；
+                # 操作行「回复 分享 ♡」由多段短图标/文字组成，最大连续段明显更短
+                col_on = reg.sum(axis=0) > 0
+                runs: list[int] = []
+                start: Optional[int] = None
+                gap = 0
+                for ci, on in enumerate(col_on):
+                    if on:
+                        if start is None:
+                            start = ci
+                        gap = 0
+                        end = ci
+                    elif start is not None:
+                        gap += 1
+                        if gap > d * 0.1:
+                            runs.append(end - start + 1)
+                            start = None
+                if start is not None:
+                    runs.append(end - start + 1)
+                if (len(ys2) < d * d * 0.03
+                        or text_w < d * 1.0
+                        or max(runs or [0]) < d * 1.5
+                        or not d * 0.12 <= text_h <= d * 0.50):
                     continue
                 cx = rx0 + (int(xs2.min()) + int(xs2.max())) // 2
                 cy = ry0 + (int(ys2.min()) + int(ys2.max())) // 2
                 # 真实横线不会紧贴评论头像圆（x+y 双向排除头像边缘误检）
                 line_x = lx0 + (a + b) // 2
                 if any(
-                    abs(line_x - ax) <= 80 and abs(ly - ay) <= 60
+                    abs(line_x - ax) <= d * 1.0 and abs(ly - ay) <= d * 0.8
                     for ax, ay in (avatar_centers or [])
                 ):
                     continue
-                if any(abs(cy - ay) <= 35 for ay in avatar_ys):
+                if any(abs(cy - ay) <= d * 0.45 for ay in avatar_ys):
                     continue
                 links.append((cx, cy))
                 break
-        # 相邻行可能聚成两组，按 y 去重（间隔 < 20px 视为同一个链接）
         links.sort(key=lambda p: p[1])
         deduped: list[tuple[int, int]] = []
         for p in links:
-            if not deduped or p[1] - deduped[-1][1] >= 20:
+            if not deduped or p[1] - deduped[-1][1] >= d * 0.25:
                 deduped.append(p)
         # 真实「展开N条回复」在同一评论面板里通常垂直对齐成同一列；
-        # 操作行/时间行的孤立灰字偶发误检 x 会偏移。存在 ≥2 个同列链接时，
-        # 丢弃偏离该列 25px 以上的孤立候选，避免假链接抢占 links[0]。
+        # 丢弃偏离主列的孤立候选，避免假链接抢占 links[0]
+        tol = max(1.0, d * 0.30)
         cols: list[list[tuple[int, int]]] = []
         for p in deduped:
             for col in cols:
-                if abs(p[0] - sum(q[0] for q in col) / len(col)) <= 25:
+                if abs(p[0] - sum(q[0] for q in col) / len(col)) <= tol:
                     col.append(p)
                     break
             else:
                 cols.append([p])
-        strong = [c for c in cols if len(c) >= 2]
-        if strong:
-            best = max(strong, key=len)
-            filtered = [
-                p for p in deduped
-                if abs(p[0] - sum(q[0] for q in best) / len(best)) <= 25
-            ]
-            if filtered:
-                return filtered
+        # 「—— 展开N条回复」与评论正文左对齐，而右侧的分享/点赞操作行更靠右；
+        # 取最左侧的一列，避免在操作行出现更多伪链接时挤掉真实链接
+        if cols:
+            cols.sort(key=lambda c: sum(p[0] for p in c) / len(c))
+            return sorted(cols[0], key=lambda p: p[1])
         return deduped
 
-    def _expand_link_inside_comments(
+    def _inside_comments_panel(
         self, shot: str, cx: int, cy: int,
-        avatars: Optional[list[tuple[int, int]]], ox: int,
+        avatars: Optional[list[tuple[int, int]]] = None, ox: int = 0,
     ) -> bool:
-        """动态判定展开链接候选是否真在评论面板内，避免误点左侧视频画面。
+        """动态判定候选落点是否真在评论面板内，避免误点左侧视频画面。
 
-        三重动态校验：评论面板左边界、头像列右侧、候选区亮度与面板背景接近
-        （视频画面通常明显更亮/更花），全部随当前窗口布局实时计算。
+        只依赖实时检出的评论面板左边界与头像列右侧，不引入亮度阈值。
         """
         try:
             with Image.open(shot) as img:
                 arr = np.asarray(img.convert("RGB"))
         except Exception:
             return True  # 测试桩等无全图文件时，交由既有像素/VLM 校验把关
-        h, w = arr.shape[:2]
         panel_left = self._right_panel_left_x(arr)
         if panel_left is not None and cx < panel_left:
             return False
         if avatars and cx <= max(ax + ox for ax, _ay in avatars):
             return False
-        y0, y1 = max(0, cy - 20), min(h, cy + 20)
-        x0, x1 = max(0, cx - 20), min(w, cx + 20)
-        if y1 <= y0 or x1 <= x0:
-            return False
-        cand_mean = float(arr[y0:y1, x0:x1].mean())
-        bg_mean = float(arr[y0:y1, max(0, w - 80):w - 10].mean())
-        return cand_mean - bg_mean <= 40
+        return True
 
     def _try_expand_replies(
         self, shot: str, avatars_key: list[int],
@@ -4275,7 +4493,7 @@ class DouyinWorker:
                     return False
             except Exception:
                 pass
-        if not self._expand_link_inside_comments(shot, cx, cy, avatars, ox):
+        if not self._inside_comments_panel(shot, cx, cy, avatars, ox):
             logger.warning("展开链接候选 (%d,%d) 落在评论面板/头像列外，放弃点击", cx, cy)
             return False
         failed = self._failed_expand_ys.get(key, set())

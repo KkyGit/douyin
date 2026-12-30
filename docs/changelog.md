@@ -5,6 +5,9 @@
 
 ## v3.3.27 (2026-12-28)
 
+- **[适配] 去掉面板/头像/展开链接的写死阈值，改全自适应**：根因是视频顶部同色灰横条被误认成消息搜索条，而 `_right_panel_left_x` 硬排「搜索条优先」导致裁剪把视频包进来，进而头像尺寸阈值/Hough 半径/横线搜索带全部按错误宽度放大，出现连续滚动、假头像点停视频、漏检展开回复。修复：面板边界改为「灰条下方背景一致性 + 逐行持续亮度跃降」双证据投票（按本图 MAD 与动态范围判显著性，无硬优先级与固定亮度阈值）；头像直径由本图近圆块尺寸聚类自标定，驱动尺寸筛选、Hough 半径与展开链接全部几何比例；展开文字用最大连续宽度区分「展开N条回复」与操作行「回复/分享」；头像与展开链接点击前统一过动态面板内护栏。
+  涉及：`douyin_worker.py`(_right_panel_left_x/_noise_baseline/_near_square_blobs_arr/_calibrate_avatar_diameter/_calibrate_diameter_from_heights/_estimate_scale_from_text_height/_detect_comment_avatars_arr/_detect_comment_avatars_hough_arr/_detect_comment_expand_links_arr/_inside_comments_panel/_action_pick_commenter/_try_expand_replies) `tests/test_douyin_worker.py`（新增 1 例）
+
 - **[评论] 从机误点视频画面导致暂停 + 展开后漏检头像跳过回复用户**：展开链接像素候选未校验是否在评论面板内，面板左边界外侧的视频灰线被当成「展开N条回复」点击；头像连通域与昵称文字粘连/尺寸失配时只检出 1 个，导致展开出的回复用户被直接滚过。修复：新增 `_expand_link_inside_comments` 三重动态校验（评论面板左边界、头像列右侧、候选亮度接近面板背景）拦住视频区假链接；新增 `_detect_comment_avatars_hough_arr` 在连通域无法形成头像竖列时用 Hough 圆列兜底，半径/间距按裁剪宽度比例自适应。全程不写死坐标或屏幕阈值。
   涉及：`douyin_worker.py`(_expand_link_inside_comments/_detect_comment_avatars_hough_arr/_detect_comment_avatars_arr/_try_expand_replies) `tests/test_douyin_worker.py`（新增 2 例）
 
