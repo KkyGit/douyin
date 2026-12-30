@@ -668,6 +668,11 @@ class DouyinWorker:
         if not isinstance(result, dict) or result.get("error"):
             logger.warning("视频标题/广告识别失败，按不过滤放行: %s", result)
             return True, ""
+        title = str(result.get("title") or "").strip()
+        logger.info(
+            "视频前置识别: title=%s topics=%s is_ad=%s",
+            title[:80], result.get("topics") or [], bool(result.get("is_ad")),
+        )
         if bool(result.get("is_ad")):
             reason = str(result.get("ad_reason") or "").strip() or "左下角出现广告标识"
             logger.info("广告视频跳过，不打开评论区: %s", reason)
