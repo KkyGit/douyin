@@ -291,6 +291,7 @@ class DouyinWorker:
         self._pending_user: str = ""       # 已点头像、等待私信的目标用户
         # 本次点击对应的话术/营销上下文（点击时确定，发送时落库）
         self._pending_message: str = ""
+        self._pending_avatar_sig: Optional[np.ndarray] = None
         self._pending_template_name: str = ""
         self._pending_intent_keyword: str = ""
         self._pending_comment_text: str = ""
@@ -351,6 +352,7 @@ class DouyinWorker:
             self._video_index = 1
             self._video_processed_count = 0
             self._pending_user = ""
+            self._pending_avatar_sig: Optional[np.ndarray] = None
             self._pending_message = ""
             self._pending_template_name = ""
             self._pending_intent_keyword = ""
@@ -1042,6 +1044,7 @@ class DouyinWorker:
         self._pending_intent_keyword = ""
         self._pending_comment_text = ""
         self._pending_video_index = self._video_index
+        self._pending_avatar_sig = None
 
     # ----------------- 主循环 -----------------
 
@@ -2338,6 +2341,8 @@ class DouyinWorker:
         self._pending_video_index = self._video_index
 
         x, y = self.browser.douyin_screenshot_to_screen(ax, ay)
+        if crop_arr is not None:
+            self._pending_avatar_sig = self._avatar_signature(crop_arr, ax, ay)
         self._set_step(f"点击用户「{name}」的头像进入主页")
         # 真正点击前落库：点击事件 id 保存到当前上下文，发送时再关联
         self._current_click_event_id = self._record_click_event(
@@ -3110,13 +3115,60 @@ class DouyinWorker:
         self._verify_state({S_DM, S_DM_INBOX}, "after_private_msg", "打开私信面板")
 
     @staticmethod
+    def _effective_common_run(a: str, b: str) -> bool:
+        """原始昵称中存在「有效连续公共片段」才认为文本相关。
+
+        要求片段包含汉字/字母/数字，避免仅靠 ✨✨✨✨、★★★ 这类通用符号撞名；
+        4 字符含 1 个有效字，或 3 字符含 2 个有效字即认为有效。
+        """
+        sa, sb = (a or "").casefold(), (b or "").casefold()
+        if not sa or not sb:
+            return False
+        prev = [0] * (len(sb) + 1)
+        best, end = 0, 0
+        for ca in sa:
+            curr = [0] * (len(sb) + 1)
+            for j, cb in enumerate(sb, 1):
+                if ca == cb:
+                    curr[j] = prev[j - 1] + 1
+                    if curr[j] > best:
+                        best, end = curr[j], j
+            prev = curr
+        if best < 3:
+            return False
+        seg = sb[end - best:end]
+        alnum = sum(1 for ch in seg if ch.isalnum())
+        return (best >= 4 and alnum >= 1) or (best >= 3 and alnum >= 2)
+
+    @staticmethod
     def _panel_name_matches_target(actual: str, target: str) -> bool:
-        """面板昵称匹配：兼容 UI 省略号截断，如「广深➕格泰...」对应完整昵称。"""
+        """面板昵称匹配：兼容归一化、模糊噪音、省略号截断与含符号的有效连续片段。"""
         if douyin_usernames_match(actual, target):
             return True
         clean = actual.rstrip(".…~～ ")
         if len(clean) >= 4 and (target.startswith(clean) or clean.startswith(target)):
             return True
+        return DouyinWorker._effective_common_run(actual, target)
+
+    def _pending_avatar_matches(self, shot: str) -> bool:
+        """用目标评论头像与私信会话/面板头像做缩略图像素比对，兜底纯符号昵称。"""
+        sig = self._pending_avatar_sig
+        if sig is None or float(sig.std()) <= 8:
+            return False
+        try:
+            with Image.open(shot) as img:
+                arr = np.asarray(img.convert("RGB"))
+            h, w = arr.shape[:2]
+            bar = self._detect_dm_inbox_bar_arr(arr)
+            candidates = [(int(w * 0.735), int(h * 0.06))]
+            if bar is not None:
+                candidates.append((bar[0] + int(w * 0.012), bar[3] + int(h * 0.050)))
+            for cx, cy in candidates:
+                cand = self._avatar_signature(arr, cx, cy)
+                if float(cand.std()) > 8 and float(np.abs(cand - sig).mean()) <= 22:
+                    return True
+        except Exception as e:
+            logger.warning("私信对象头像比对失败: %s", e)
         return False
 
     def _verify_dm_recipient(
@@ -3143,6 +3195,12 @@ class DouyinWorker:
             logger.info("校验私信对象：未读到可比对昵称（面板=%s），会话行已按昵称定位，放行", actual)
             return True, actual
         ok = self._panel_name_matches_target(actual, target)
+        if not ok and self._pending_avatar_matches(shot):
+            logger.info(
+                "私信对象文本不一致但头像匹配（面板=%s，目标=%s），按同一用户放行",
+                actual, target,
+            )
+            ok = True
         if not ok:
             logger.error("私信对象不匹配：面板为「%s」，目标为「%s」，放弃发送", actual, target)
         return ok, actual

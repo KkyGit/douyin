@@ -3086,3 +3086,48 @@ def test_locate_first_search_video_uses_numbered_vlm(tmp_path: Path, monkeypatch
     assert pos2 != pos and pos2 in remaining
 
 
+def test_effective_common_run_requires_meaningful_content():
+    """有效连续片段要含汉字/字母/数字，避免仅靠一串符号撞名"""
+    run = DouyinWorker._effective_common_run
+    assert run("✨✨广、深话事人", "✨✨广、深话...") is True
+    assert run("⭐⭐助手5", "⭐⭐助手50...") is True
+    assert run("✨✨✨✨", "✨✨✨✨") is False
+    assert run("小明哥", "小明弟") is False
+
+
+def test_pending_avatar_fallback_for_symbol_nickname(monkeypatch, tmp_path: Path):
+    """文本不明确但会话头像与评论头像一致时放行；头像不同则拦截"""
+    import numpy as np
+    from PIL import Image, ImageDraw
+
+    def draw_avatar(draw, cx, cy, color):
+        draw.ellipse((cx - 30, cy - 30, cx + 30, cy + 30), fill=color)
+        draw.rectangle((cx - 10, cy - 10, cx + 10, cy + 10), fill=(70, 40, 20))
+
+    crop = Image.new("RGB", (908, 1674), (30, 32, 40))
+    draw_avatar(ImageDraw.Draw(crop), 100, 100, (200, 120, 40))
+    arr = np.asarray(crop)
+
+    w, vlm, _browser, _ = make_worker()
+    w._crop = lambda shot, ratio: (shot, 0, 0)
+    w._pending_avatar_sig = w._avatar_signature(arr, 100, 100)
+    vlm.detect_douyin_state.side_effect = None
+    vlm.detect_douyin_state.return_value = {"state": "dm", "username": "✨✨✨✨"}
+
+    dm = Image.new("RGB", (3024, 1674), (30, 32, 40))
+    d = ImageDraw.Draw(dm)
+    d.rectangle((2300, 160, 2700, 220), fill=(70, 71, 80))
+    draw_avatar(d, 2336, 304, (200, 120, 40))
+    same_path = tmp_path / "same.png"
+    dm.save(same_path)
+    assert w._verify_dm_recipient(str(same_path), "✨✨广、深话事人") == (True, "✨✨✨✨")
+
+    dm2 = Image.new("RGB", (3024, 1674), (30, 32, 40))
+    d2 = ImageDraw.Draw(dm2)
+    d2.rectangle((2300, 160, 2700, 220), fill=(70, 71, 80))
+    draw_avatar(d2, 2336, 304, (40, 90, 210))
+    diff_path = tmp_path / "diff.png"
+    dm2.save(diff_path)
+    assert w._verify_dm_recipient(str(diff_path), "✨✨广、深话事人") == (False, "✨✨✨✨")
+
+

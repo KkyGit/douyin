@@ -126,6 +126,8 @@
   涉及：`core/douyin_worker.py`(_detect_search_first_video_arr/_vlm_find_search_first_video) `tests/test_douyin_worker.py`(新增 2 例，全量 129 passed)
 - **[搜索] 编号卡片 + 动态卡片边界替代比例先验**：上一条的「左侧 1.5% 取背景、前 35% 限制首卡」仍属于布局先验，不是真正适配。改为从当前截图自适应估计页面深色背景、按第一行内容带与竖向间隙动态切出所有候选卡片矩形，画红圈编号后由 VLM 语义选出「第一行最左侧第一个真实视频」；点击坐标取该卡片像素中心，失效时排除该候选再试。VLM 兜底改为整图定位仅校验搜索页范围。大屏真实截图检出 3 张候选卡，首卡中心 `(320,724)`。
   涉及：`core/vlm.py`(_PROMPT_DOUYIN_SEARCH_NUMBERED_CARDS/recognize_numbered_search_card) `core/douyin_worker.py`(_detect_search_cards_arr/_annotate_search_cards/_locate_first_search_video/_search_and_open_video) `tests/test_douyin_worker.py`(新增 3 例、更新 1 例，全量 132 passed)
+- **[私信] 符号/表情昵称的对象校验增强**：原昵称归一化会删掉符号表情，纯符号昵称无法比对。新增原始字符串「有效连续公共片段」（≥4 字符且含汉字/字母/数字，或 ≥3 字符含 2 个有效字），避免 `✨✨✨✨` 这类通用符号撞名；点评论头像时保存头像缩略图特征，文本不一致但与私信会话/面板头像高度相似时按同一用户放行，文本与头像均不一致才拦截。
+  涉及：`core/douyin_worker.py`(_effective_common_run/_panel_name_matches_target/_pending_avatar_matches/_verify_dm_recipient/_action_pick_commenter) `tests/test_douyin_worker.py`(新增 2 例，全量 134 passed)
 
 ## v3.3.26 (2026-08-27)
 
