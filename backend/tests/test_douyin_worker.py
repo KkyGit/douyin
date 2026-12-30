@@ -466,7 +466,7 @@ def test_dm_send_aborts_when_recipient_mismatch(monkeypatch):
 
 
 def test_dm_send_proceeds_when_recipient_matches_or_unknown(monkeypatch):
-    """昵称一致或识别失败时均正常发送（不误拦截）"""
+    """消息列表路径：昵称一致才发送；读不到/超时拦截，防止把历史会话误发"""
     from PIL import Image, ImageDraw
 
     img = Image.new("RGB", (3024, 1898), (37, 38, 49))
@@ -479,12 +479,12 @@ def test_dm_send_proceeds_when_recipient_matches_or_unknown(monkeypatch):
     img.save(path)
 
     cases = (
-        ("ming", {"state": "dm", "username": "ming.🐰"}),        # 归一化后一致
-        ("zuohaozi198711", {"state": "dm", "username": "zuohaoziji198711"}),  # OCR 噪音变体 → 模糊匹配放行
-        ("ming", {"state": "dm", "username": ""}),                # 未识别到 → 放行
-        ("ming", {"state": "dm", "error": "timeout"}),            # 识别失败 → 放行
+        ("ming", {"state": "dm", "username": "ming.🐰"}, True),   # 归一化后一致
+        ("zuohaozi198711", {"state": "dm", "username": "zuohaoziji198711"}, True),  # OCR 噪音变体 → 模糊匹配放行
+        ("ming", {"state": "dm", "username": ""}, False),         # 消息列表路径未识别到 → 拦截
+        ("ming", {"state": "dm", "error": "timeout"}, False),     # 消息列表路径识别失败 → 拦截
     )
-    for target, result in cases:
+    for target, result, should_send in cases:
         monkeypatch.setattr(dw, "record_douyin_message", lambda *a, **k: 1)
         w, vlm, browser, _sent = make_worker(state_seq=["dm"])
         browser.take_douyin_screenshot.return_value = str(path)
@@ -492,8 +492,12 @@ def test_dm_send_proceeds_when_recipient_matches_or_unknown(monkeypatch):
         w._from_inbox = True
         vlm.detect_douyin_state.side_effect = lambda shot, r=result: dict(r)
         w._run_real_iteration(1)
-        assert w._after_send is True, f"应正常发送: target={target}, panel={result}"
-        w.action.type_chinese.assert_called_once()
+        assert w._after_send is True, f"应结束本轮: target={target}, panel={result}"
+        if should_send:
+            w.action.type_chinese.assert_called_once()
+        else:
+            assert w.action.type_chinese.call_count == 0
+            assert w._stats["mismatch_skipped"] == 1
 
 
 def test_username_variants_dedup(monkeypatch):
@@ -2343,6 +2347,70 @@ def test_close_dm_vlm_fallback_rejects_top_pin(monkeypatch):
     w._action_close_dm(shot)
     assert clicks == []
     assert any("esc" in k for k in keys)
+    td.cleanup()
+
+
+def test_verify_dm_recipient_strict_for_inbox_path(monkeypatch):
+    """从消息列表点进历史会话时，读不到昵称/数字抖音号必须拦截，不能误发"""
+    w, vlm, _, _ = make_worker()
+    w._crop = lambda shot, ratio: (shot, 0, 0)
+    vlm.detect_douyin_state.side_effect = None
+
+    vlm.detect_douyin_state.return_value = {"state": "dm", "username": ""}
+    assert w._verify_dm_recipient("/tmp/dy.png", "目标", allow_unknown=True) == (True, "")
+    assert w._verify_dm_recipient("/tmp/dy.png", "目标", allow_unknown=False) == (False, "")
+
+    vlm.detect_douyin_state.return_value = {"state": "dm", "username": "1234567890"}
+    assert w._verify_dm_recipient("/tmp/dy.png", "目标", allow_unknown=False) == (False, "1234567890")
+
+    vlm.detect_douyin_state.return_value = {"state": "dm", "username": "别人"}
+    assert w._verify_dm_recipient("/tmp/dy.png", "目标", allow_unknown=False) == (False, "别人")
+
+    vlm.detect_douyin_state.return_value = {"state": "dm", "username": "目标"}
+    assert w._verify_dm_recipient("/tmp/dy.png", "目标", allow_unknown=False) == (True, "目标")
+
+
+def test_action_send_dm_scrolls_inbox_to_find_older_conversation(monkeypatch):
+    """目标历史会话在列表下方时，向下滚动消息列表找到后再点，不盲点第一行"""
+    from PIL import Image
+
+    class _Clock:
+        t = 0.0
+
+        def monotonic(self):
+            self.t += 0.5
+            return self.t
+
+        def sleep(self, _seconds):
+            pass
+
+    td = tempfile.TemporaryDirectory()
+    shot = str(Path(td.name) / "inbox.png")
+    Image.new("RGB", (3024, 1674), (30, 32, 40)).save(shot)
+
+    w, vlm, browser, _ = make_worker(state_seq=["dm"])
+    w.wait["inbox_settle"] = 0.1
+    w._detect_dm_input_send = lambda s: (None, None)
+    w._detect_dm_inbox = lambda s: (2500, 600)
+    w._verify_state = lambda *a, **k: True
+    browser.take_douyin_screenshot.return_value = shot
+    monkeypatch.setattr(dw, "time", _Clock())
+    monkeypatch.setattr(
+        vlm, "find_douyin_conversation",
+        lambda s, target, crop_ratio=None: (
+            {"found": True, "center": [2500, 900]}
+            if w.action.scroll.call_count > 0 else {"found": False}
+        ),
+    )
+    clicks = []
+    w._click = lambda x, y, desc: clicks.append((x, y, desc))
+
+    w._action_send_dm(shot, "历史用户")
+
+    assert w.action.scroll.call_count == 1
+    assert w.action.scroll.call_args.args[0] < 0
+    assert clicks == [(2500, 900, "点击目标用户会话")]
+    assert w._from_inbox is True
     td.cleanup()
 
 

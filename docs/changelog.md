@@ -104,6 +104,9 @@
 - **[状态/私信] 从机个人主页误判 dm_inbox 与置顶图钉误点循环**：从机实测已回到个人主页，右上「关注+私信」按钮 bbox≈(2298,156)-(2678,256) 满足 `_detect_dm_inbox_arr` 的灰搜索条 RGB/尺寸条件，而状态分类先判 `dm_inbox` 后判 `profile`；随后 `_action_close_dm` 直接调 `_detect_dm_close_x`，按右上最右侧亮块选中 y≈0.03h 的置顶图钉而非 y≈0.087h 的关闭 X，点击后画面不变形成循环。修复：新增「红色关注+灰色私信」按钮对识别并优先判 `profile`；关闭 X 的像素与 VLM 兜底均限制在 6%~14%h 标题栏区间，顶部图钉一律排除并降级 Esc。
   教训：主页按钮与消息搜索条灰度和尺寸重叠时，必须靠组合按钮对互斥；关闭 X 检测不能只按最右侧亮块选点
   涉及：`core/douyin_worker.py`(_has_profile_action_pair_arr/_classify_pixel_state_arr/_detect_dm_close_x_arr/_action_close_dm) `tests/test_douyin_worker.py`(新增 3 例) `tests/test_center_db.py` `tests/test_sync_api.py`(动态化测试日期，全量 113 passed)
+- **[私信] 历史会话不在消息列表第一行导致等待/发错人**：中心库去重只能覆盖程序历史，账号手动聊过的旧会话仍可能在列表下方；旧实现当前屏找不到目标就连续 2 次后跳过，不滚动消息列表，且发送前对象校验读不到昵称时放行，有误发风险。修复：消息列表按昵称查找时最多向下滚动 3 页继续找，始终不盲点第一行；从消息列表进入的会话采用严格校验，必须读到匹配昵称才发送，读不到/数字抖音号/超时一律 `failed_skipped`，主页直进 dm 仍保持放行。
+  教训：历史会话顺序不可假设；宁可跳过也不要在对象不明时发送
+  涉及：`core/douyin_worker.py`(_verify_dm_recipient/_action_send_dm/_detect_dm_inbox_arr) `tests/test_douyin_worker.py`(新增/更新 3 例，全量 115 passed)
 
 ## v3.3.26 (2026-08-27)
 

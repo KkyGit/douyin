@@ -2537,7 +2537,7 @@ class DouyinWorker:
         """检测「消息」会话列表面板（新会话点私信后打开的是列表而非聊天窗口）。
 
         通过右侧面板上方的灰色「搜索」条（取最大的灰块连通域）定位列表；
-        返回第一行会话（最新会话，即目标任务）的点击点。
+        返回第一行会话的点击点，仅用于限定会话行区域，不假定它就是目标任务。
         """
         try:
             with Image.open(shot) as img:
@@ -2805,36 +2805,40 @@ class DouyinWorker:
         self._from_inbox = False  # 从主页直接进入，会话天然属于当前用户
         self._verify_state({S_DM, S_DM_INBOX}, "after_private_msg", "打开私信面板")
 
-    def _verify_dm_recipient(self, shot: str, target: str) -> tuple[bool, str]:
+    def _verify_dm_recipient(
+        self, shot: str, target: str, allow_unknown: bool = True,
+    ) -> tuple[bool, str]:
         """发送前核对私信面板顶部昵称是否为目标用户。
 
         点击头像/私信按钮后，像素分类只看布局是否变成 profile/dm，不看对象是谁。
         点太快时可能停在上一用户主页、或私信面板残留旧会话，导致发错人却记在目标
         用户名下。这里在真正输入前读一次面板顶部昵称做最后一道防线。
 
-        Returns (ok, actual)：识别失败/未读到昵称时放行（避免偶发 VLM 失败卡死）；
-        明确读到不同昵称时返回 (False, actual) 拦截发送。
+        Returns (ok, actual)：从主页直接进 dm（allow_unknown=True）时识别失败放行；
+        从消息列表点进历史会话（allow_unknown=False）时，必须明确读到匹配昵称，
+        读不到/数字抖音号/识别异常一律拦截，宁可跳过也不发错人。
         """
         if not target or self.dry_run:
             return True, ""
+        unknown_ok = "放行" if allow_unknown else "拦截"
         try:
             crop_path, _, _ = self._crop(shot, (0.70, 0.0, 1.0, 0.14))
             result = self.vlm.detect_douyin_state(crop_path)
         except Exception as e:
-            logger.warning("校验私信对象异常(%s)，放行", e)
-            return True, ""
+            logger.warning("校验私信对象异常(%s)，%s", e, unknown_ok)
+            return allow_unknown, ""
         if not isinstance(result, dict) or "error" in result:
-            logger.warning("校验私信对象识别失败，放行: %s", result)
-            return True, ""
+            logger.warning("校验私信对象识别失败，%s: %s", unknown_ok, result)
+            return allow_unknown, ""
         actual = str(result.get("username", "") or "").strip()
         if not actual:
-            logger.info("校验私信对象：未识别到昵称，放行")
-            return True, ""
-        # 面板显示纯数字抖音号时无法与评论昵称比对，放行（这类会话多为直接进 dm，
-        # 本就不需校验；inbox 路径点错时面板显示的是昵称，仍能被下面的比对拦住）
+            logger.info("校验私信对象：未识别到昵称，%s", unknown_ok)
+            return allow_unknown, ""
+        # 面板显示纯数字抖音号时无法与评论昵称比对：主页直进可放行，
+        # 消息列表路径必须确认昵称，避免把历史会话误当目标。
         if actual.isdigit():
-            logger.info("校验私信对象：面板为抖音号「%s」，无法按昵称比对，放行", actual)
-            return True, actual
+            logger.info("校验私信对象：面板为抖音号「%s」，无法按昵称比对，%s", actual, unknown_ok)
+            return allow_unknown, actual
         ok = douyin_usernames_match(actual, target)
         if not ok:
             logger.error("私信对象不匹配：面板为「%s」，目标为「%s」，放弃发送", actual, target)
@@ -2875,34 +2879,63 @@ class DouyinWorker:
                     except Exception:
                         list_top = 0.16
                     list_crop = (0.75, list_top, 1.0, 0.98)
-                    deadline = time.monotonic() + max(settle * 2, 3.0)
                     cur_shot = shot
-                    while True:
-                        loc = self.vlm.find_douyin_conversation(
-                            cur_shot, target, crop_ratio=list_crop,
+                    # 历史会话可能排在列表下方：当前屏找不到就向下滚动消息列表，
+                    # 最多翻 3 页，绝不盲点第一行。
+                    for page in range(4):
+                        deadline = time.monotonic() + (
+                            max(settle * 2, 3.0) if page == 0 else max(settle, 1.5)
                         )
-                        center = loc.get("center") if isinstance(loc, dict) else None
-                        if (isinstance(loc, dict) and loc.get("found")
-                                and isinstance(center, (list, tuple)) and len(center) == 2):
-                            try:
-                                cand = (int(center[0]), int(center[1]))
-                                # 行区域校验：会话只可能出现在检测到的首行及下方，
-                                # 拦住 VLM 把搜索栏/空白区当成会话行（实测误报 y=404）。
-                                if (cand[1] >= inbox_pt[1] - 40
-                                        and cand[0] >= inbox_pt[0] - 120):
-                                    target_pt = cand
-                                    break
-                                logger.warning(
-                                    "VLM 会话坐标 (%d,%d) 不在消息列表行区域(首行=%s)，继续等待",
-                                    cand[0], cand[1], inbox_pt,
-                                )
-                            except (TypeError, ValueError):
-                                pass
-                        if time.monotonic() >= deadline:
+                        while True:
+                            loc = self.vlm.find_douyin_conversation(
+                                cur_shot, target, crop_ratio=list_crop,
+                            )
+                            center = loc.get("center") if isinstance(loc, dict) else None
+                            if (isinstance(loc, dict) and loc.get("found")
+                                    and isinstance(center, (list, tuple)) and len(center) == 2):
+                                try:
+                                    cand = (int(center[0]), int(center[1]))
+                                    # 行区域校验：会话只可能出现在检测到的首行及下方，
+                                    # 拦住 VLM 把搜索栏/空白区当成会话行（实测误报 y=404）。
+                                    if (cand[1] >= inbox_pt[1] - 40
+                                            and cand[0] >= inbox_pt[0] - 120):
+                                        target_pt = cand
+                                        break
+                                    logger.warning(
+                                        "VLM 会话坐标 (%d,%d) 不在消息列表行区域(首行=%s)，继续等待",
+                                        cand[0], cand[1], inbox_pt,
+                                    )
+                                except (TypeError, ValueError):
+                                    pass
+                            if time.monotonic() >= deadline:
+                                break
+                            time.sleep(0.4)
+                            fresh_shot = self.browser.take_douyin_screenshot(
+                                filename="dy_inbox_wait.png", quiet=True,
+                            )
+                            if fresh_shot:
+                                cur_shot = fresh_shot
+                        if target_pt is not None or page >= 3:
                             break
-                        time.sleep(0.4)
+                        self._set_step(
+                            f"消息列表：向下滚动查找「{target}」({page + 1}/3)..."
+                        )
+                        try:
+                            with Image.open(cur_shot) as img:
+                                iw, ih = img.size
+                            sx, sy = self.browser.douyin_screenshot_to_screen(
+                                int(iw * 0.88), int(ih * 0.55)
+                            )
+                            self.action.scroll(
+                                -3, x=sx, y=sy,
+                                description="消息列表向下滚动查找目标会话",
+                            )
+                        except Exception as e:
+                            logger.warning("消息列表滚动失败: %s", e)
+                            break
+                        time.sleep(0.5)
                         fresh_shot = self.browser.take_douyin_screenshot(
-                            filename="dy_inbox_wait.png", quiet=True,
+                            filename="dy_inbox_scroll.png", quiet=True,
                         )
                         if fresh_shot:
                             cur_shot = fresh_shot
@@ -2967,7 +3000,7 @@ class DouyinWorker:
         # 从主页直接打开的 dm 天然属于当前主页用户，且面板显示抖音号（数字）——
         # 与评论昵称无法匹配，若校验会误拦大量正确会话（表现为"已私聊但没发你好"）。
         if self._from_inbox:
-            ok, panel_user = self._verify_dm_recipient(shot, target)
+            ok, panel_user = self._verify_dm_recipient(shot, target, allow_unknown=False)
             if not ok:
                 reason = f"会话对象不匹配(面板={panel_user})"
                 self._flow_add(judgment=reason, result="未发送（对象不匹配）")
