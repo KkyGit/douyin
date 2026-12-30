@@ -2272,20 +2272,19 @@ class DouyinWorker:
 
     def _detect_dm_close_x_arr(self, arr: np.ndarray) -> Optional[tuple[int, int]]:
         h, w = arr.shape[:2]
-        # 两种私信面板布局：主页叠加面板 X 约在 (0.975w, 0.087h)；视频详情页叠加面板
-        # X 在右上角标题栏约 (0.98w, 0.022h)。取右上区域最右侧的亮色小块即可命中 X。
-        roi = (int(w * 0.93), int(h * 0.01), w - 2, int(h * 0.13))
+        # 只认私信面板标题栏 X（y≈0.087h）。顶部 y≈0.03h 的置顶「图钉」
+        # 也在右上 ROI 内，旧逻辑按最右侧亮块会误点图钉，导致面板关不掉。
+        roi = (int(w * 0.93), int(h * 0.06), w - 2, int(h * 0.14))
         comps = self._bright_clusters_arr(arr, roi, thr=105)
         cands = [
             c for c in comps
             if 12 <= c[0] <= 4000
+            and 0.06 * h <= c[6] <= 0.14 * h
             and (c[3] - c[1]) <= w * 0.05 and (c[4] - c[2]) <= h * 0.05
         ]
         if not cands:
             return None
-        # 注意：面板顶部 y≈0.03h 处有置顶「图钉」图标（亮块面积比 X 更大），
-        # 不能按面积选；真 X 在最右侧且位于面板标题栏（y≈0.087h），按最右侧命中。
-        c = max(cands, key=lambda c: c[5])  # 最右侧
+        c = max(cands, key=lambda c: c[5])  # 标题栏内最右侧
         return c[5], c[6]
 
     def _detect_dm_close_x(self, shot: str) -> Optional[tuple[int, int]]:
@@ -2620,6 +2619,49 @@ class DouyinWorker:
         close_x = self._detect_dm_close_x_arr(arr)
         return close_x is not None and 0.06 * h <= close_x[1] <= 0.14 * h
 
+    @staticmethod
+    def _has_profile_action_pair_arr(arr: np.ndarray) -> bool:
+        """识别主页右上角「红色关注 + 灰色私信」按钮对，排除把私信按钮误当消息搜索条。"""
+        h, w = arr.shape[:2]
+        x0, y0, x1, y1 = int(w * 0.60), int(h * 0.06), w, int(h * 0.26)
+        if x1 <= x0 or y1 <= y0:
+            return False
+        sub = arr[y0:y1, x0:x1].astype(np.int16)
+        r, g, b = sub[..., 0], sub[..., 1], sub[..., 2]
+        mx = np.maximum(np.maximum(r, g), b)
+        mn = np.minimum(np.minimum(r, g), b)
+        v = (r + g + b) / 3.0
+        red_mask = (r > 150) & ((r - g) > 50) & ((r - b) > 30)
+        gray_mask = ((v >= 70) & (v <= 180) & ((mx - mn) <= 22) & ((b - r) <= 20))
+        from scipy import ndimage
+        min_area = max(300, int(w * h * 0.00025))
+
+        def boxes(mask: np.ndarray) -> list[tuple[int, int, int, int]]:
+            labels, num = ndimage.label(mask)
+            counts = np.bincount(labels.ravel())
+            out: list[tuple[int, int, int, int]] = []
+            for lb, sl in enumerate(ndimage.find_objects(labels), 1):
+                if sl is None or counts[lb] < min_area:
+                    continue
+                ys, xs = sl
+                bw, bh = xs.stop - xs.start, ys.stop - ys.start
+                out.append(((xs.start + xs.stop) // 2, (ys.start + ys.stop) // 2, bw, bh))
+            return out
+
+        reds = [
+            bx for bx in boxes(red_mask)
+            if w * 0.04 <= bx[2] <= w * 0.18 and h * 0.02 <= bx[3] <= h * 0.09
+        ]
+        grays = [
+            bx for bx in boxes(gray_mask)
+            if w * 0.08 <= bx[2] <= w * 0.20 and h * 0.03 <= bx[3] <= h * 0.09
+        ]
+        return any(
+            gx > rx and abs(gy - ry) <= h * 0.05
+            for rx, ry, _, _ in reds
+            for gx, gy, _, _ in grays
+        )
+
     def _classify_pixel_state_arr(self, arr: np.ndarray) -> Optional[str]:
         """按界面像素特征分类当前状态：comments / dm / dm_inbox / profile / None。
 
@@ -2635,6 +2677,10 @@ class DouyinWorker:
         # 靠「评论 tab 红线 + 暗面板」排除后再看其他状态。
         if self._has_comments_tab(arr):
             return S_COMMENTS
+        # 主页右上「关注+私信」按钮可能落入消息搜索条的 RGB/尺寸区间，
+        # 先用按钮对排除 profile，避免明明已回主页却继续判 dm_inbox。
+        if self._has_profile_action_pair_arr(arr):
+            return S_PROFILE
         if self._detect_dm_inbox_arr(arr) is not None:
             return S_DM_INBOX
         pdm = self._detect_profile_dm_button_arr(arr)
@@ -3029,7 +3075,7 @@ class DouyinWorker:
                 try:
                     with Image.open(shot) as img:
                         w, h = img.size
-                    if sx >= w * 0.90 and sy <= h * 0.15:
+                    if sx >= w * 0.90 and 0.06 * h <= sy <= 0.14 * h:
                         pos = (sx, sy)
                 except Exception:
                     pass

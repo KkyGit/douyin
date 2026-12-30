@@ -1,4 +1,5 @@
 """多机数据汇总接口测试：幂等合并、事件关联与令牌校验。"""
+from datetime import datetime
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -22,12 +23,12 @@ def test_sync_ingest_is_idempotent_and_maps_click_event_id(monkeypatch, tmp_path
         "machine_id": "mac-02",
         "events": [{
             "id": 11, "account": "account_b", "username": "峰爸",
-            "status": "clicked", "click_time": "2026-12-29 10:00:00",
+            "status": "clicked", "click_time": f"{datetime.now():%Y-%m-%d} 10:00:00",
         }],
         "messages": [{
             "id": 22, "click_event_id": 11, "account": "account_b",
             "username": "峰爸", "message": "你好", "status": "sent",
-            "send_time": "2026-12-29 10:00:10",
+            "send_time": f"{datetime.now():%Y-%m-%d} 10:00:10",
         }],
     }
     r1 = client.post("/api/sync/ingest", json=payload)

@@ -2296,6 +2296,56 @@ def test_dm_panel_classification_needs_combined_signature():
     assert w._classify_pixel_state_arr(np.asarray(img)) == "dm"
 
 
+def test_profile_action_pair_not_misclassified_as_dm_inbox():
+    """主页右上「关注+私信」按钮即使落入消息搜索条 RGB/尺寸，也必须判 profile"""
+    import numpy as np
+
+    arr = np.full((1674, 3024, 3), (28, 33, 46), dtype=np.uint8)
+    arr[156:256, 2100:2290] = (234, 68, 90)   # 红色关注按钮
+    arr[156:256, 2298:2678] = (70, 71, 80)    # 灰色私信按钮
+
+    w, *_ = make_worker()
+    assert w._detect_dm_inbox_arr(arr) is not None  # 旧逻辑确实会命中搜索条条件
+    assert w._classify_pixel_state_arr(arr) == "profile"
+
+
+def test_dm_close_x_excludes_top_pin():
+    """顶部置顶图钉不能当成私信面板关闭 X，必须命中标题栏高度区间"""
+    import numpy as np
+
+    arr = np.full((1674, 3024, 3), (30, 32, 40), dtype=np.uint8)
+    arr[47:67, 2935:2955] = (220, 220, 220)   # 顶部置顶图钉
+    arr[128:148, 2970:2990] = (220, 220, 220)  # 标题栏关闭 X
+
+    w, *_ = make_worker()
+    pos = w._detect_dm_close_x_arr(arr)
+    assert pos is not None
+    assert abs(pos[0] - 2980) <= 10 and 120 <= pos[1] <= 155
+
+
+def test_close_dm_vlm_fallback_rejects_top_pin(monkeypatch):
+    """关闭私信时 VLM 若返回顶部图钉坐标，降级 Esc，不点击图钉"""
+    from PIL import Image
+
+    td = tempfile.TemporaryDirectory()
+    shot = str(Path(td.name) / "dm.png")
+    Image.new("RGB", (3024, 1674), (30, 32, 40)).save(shot)
+
+    w, vlm, _, _ = make_worker()
+    monkeypatch.setattr(w, "_detect_dm_close_x", lambda s: None)
+    monkeypatch.setattr(w, "_verify_state", lambda *a, **k: True)
+    vlm.find_douyin_element.return_value = {"found": True, "center": [2945, 57]}
+    clicks = []
+    keys = []
+    w._click = lambda x, y, desc: clicks.append((x, y, desc))
+    monkeypatch.setattr(w.action, "press_key", lambda desc, **kw: keys.append(desc))
+
+    w._action_close_dm(shot)
+    assert clicks == []
+    assert any("esc" in k for k in keys)
+    td.cleanup()
+
+
 def test_verify_state_rechecks_before_recovery(monkeypatch):
     """切换超时后先重截复核（像素 + VLM），确认未到目标页才触发误点纠正"""
     from PIL import Image, ImageDraw

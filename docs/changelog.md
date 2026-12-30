@@ -101,6 +101,9 @@
 - **[评论] 外接屏展开横线位置右移导致无法展开回复**：外接屏真实裁剪中横线在 x=308..364(0.37w)，旧检测器只查 16%~27%w（主机旧布局 x=176..227），因此漏检并误把 x≈243 头像圆边缘当横线，后续 VLM 又点到 AI 面板。修复：横线搜索带放宽到 16%~45%w、宽度 4.5%~10%w，按横向+纵向距离排除紧邻头像的伪横线，底部 92% 以后不再检测；VLM 兜底 X 上限同步放宽到 55%w。真实外接屏截图检出 3 条展开回复链接。
   教训：面板变宽后 UI 元素整体右移，不能把展开横线的相对 x 固定在主机标定区间
   涉及：`core/douyin_worker.py`(_detect_comment_expand_links_arr/_try_expand_replies) `tests/test_douyin_worker.py`(更新 1 例，全量 110 passed)
+- **[状态/私信] 从机个人主页误判 dm_inbox 与置顶图钉误点循环**：从机实测已回到个人主页，右上「关注+私信」按钮 bbox≈(2298,156)-(2678,256) 满足 `_detect_dm_inbox_arr` 的灰搜索条 RGB/尺寸条件，而状态分类先判 `dm_inbox` 后判 `profile`；随后 `_action_close_dm` 直接调 `_detect_dm_close_x`，按右上最右侧亮块选中 y≈0.03h 的置顶图钉而非 y≈0.087h 的关闭 X，点击后画面不变形成循环。修复：新增「红色关注+灰色私信」按钮对识别并优先判 `profile`；关闭 X 的像素与 VLM 兜底均限制在 6%~14%h 标题栏区间，顶部图钉一律排除并降级 Esc。
+  教训：主页按钮与消息搜索条灰度和尺寸重叠时，必须靠组合按钮对互斥；关闭 X 检测不能只按最右侧亮块选点
+  涉及：`core/douyin_worker.py`(_has_profile_action_pair_arr/_classify_pixel_state_arr/_detect_dm_close_x_arr/_action_close_dm) `tests/test_douyin_worker.py`(新增 3 例) `tests/test_center_db.py` `tests/test_sync_api.py`(动态化测试日期，全量 113 passed)
 
 ## v3.3.26 (2026-08-27)
 

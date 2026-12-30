@@ -1,4 +1,5 @@
 """中心数据库（DATABASE_URL）路径测试：SQL 占位符转换、幂等建表与业务查询。"""
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -66,12 +67,12 @@ def test_center_db_via_database_url(monkeypatch, tmp_path: Path):
         db.execute(
             "INSERT INTO douyin_click_events (account, username, status, click_time) "
             "VALUES (?, ?, ?, ?)",
-            ("account_b", "峰爸", "clicked", "2026-12-29 10:00:00"),
+            ("account_b", "峰爸", "clicked", f"{datetime.now():%Y-%m-%d} 10:00:00"),
         )
         db.execute(
             "INSERT INTO douyin_messages (account, username, message, status, send_time, click_event_id) "
             "VALUES (?, ?, ?, ?, ?, ?)",
-            ("account_b", "峰爸", "你好", "sent", "2026-12-29 10:00:10", 1),
+            ("account_b", "峰爸", "你好", "sent", f"{datetime.now():%Y-%m-%d} 10:00:10", 1),
         )
         row = db.query_one(
             "SELECT COUNT(*) AS c FROM douyin_messages WHERE status = ? AND account = ?",
