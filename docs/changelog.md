@@ -5,6 +5,9 @@
 
 ## v3.3.27 (2026-12-28)
 
+- **[评论] 单列大头像被按列成员数误杀导致漏点用户**：主评论头像（更大、靠左）与展开回复头像（更小、右缩进）混排时，主评论列本屏只有 1 个头像，`keep = [c for c in cols if len(c) >= 2]` 将其当噪声丢弃，滚动后该用户被跳过。修复：去掉「同列 ≥2」及成员数相关硬规则，改为每个近圆候选独立按画面证据判定——实心度更接近圆(π/4)而非方块(1)排除了圆角方块 AI 图标；色差/纹理相对本图背景 MAD 噪声基线、尺寸簇支持度相对本图分布共同确认，允许多个头像尺寸簇共存。全程无写死像素/数量阈值。
+  涉及：`douyin_worker.py`(_near_square_blobs_arr/_calibrate_avatar_diameter/_detect_comment_avatars_arr) `tests/test_douyin_worker.py`（新增 1 例）
+
 - **[适配] 去掉面板/头像/展开链接的写死阈值，改全自适应**：根因是视频顶部同色灰横条被误认成消息搜索条，而 `_right_panel_left_x` 硬排「搜索条优先」导致裁剪把视频包进来，进而头像尺寸阈值/Hough 半径/横线搜索带全部按错误宽度放大，出现连续滚动、假头像点停视频、漏检展开回复。修复：面板边界改为「灰条下方背景一致性 + 逐行持续亮度跃降」双证据投票（按本图 MAD 与动态范围判显著性，无硬优先级与固定亮度阈值）；头像直径由本图近圆块尺寸聚类自标定，驱动尺寸筛选、Hough 半径与展开链接全部几何比例；展开文字用最大连续宽度区分「展开N条回复」与操作行「回复/分享」；头像与展开链接点击前统一过动态面板内护栏。
   涉及：`douyin_worker.py`(_right_panel_left_x/_noise_baseline/_near_square_blobs_arr/_calibrate_avatar_diameter/_calibrate_diameter_from_heights/_estimate_scale_from_text_height/_detect_comment_avatars_arr/_detect_comment_avatars_hough_arr/_detect_comment_expand_links_arr/_inside_comments_panel/_action_pick_commenter/_try_expand_replies) `tests/test_douyin_worker.py`（新增 1 例）
 

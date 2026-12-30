@@ -3416,6 +3416,42 @@ def test_panel_left_rejects_false_gray_bar_above_bright_video():
     assert left is not None and 2050 <= left <= 2150, left
 
 
+def test_avatars_in_mixed_sizes_and_single_column_are_kept():
+    """主评论大头像单独一列 + 展开回复小头像右缩进混排时，不能按列成员数误杀单列头像"""
+    import numpy as np
+    from PIL import Image, ImageDraw
+
+    rng = np.random.default_rng(7)
+    crop = Image.new("RGB", (900, 1600), (26, 28, 38))
+    draw = ImageDraw.Draw(crop)
+    # 圆角方块 AI 图标：实心度接近 1，须被圆度证据排除
+    draw.rounded_rectangle((40, 300, 100, 360), radius=10, fill=(210, 205, 195))
+    # 右侧缩进的小头像列（76px，2 个）
+    for cy in (520, 1100):
+        yy, xx = np.ogrid[:1600, :900]
+        disk = ((xx - 180) ** 2 + (yy - cy) ** 2) <= 38 ** 2
+        tex = rng.normal(140, 40, (1600, 900)).clip(35, 230).astype(np.uint8)
+        a = np.asarray(crop).copy()
+        for c in range(3):
+            a[:, :, c] = np.where(disk, tex, a[:, :, c])
+        crop = Image.fromarray(a)
+    # 左侧单独一列的大头像（94px，1 个）：此前因 len(col)<2 被丢弃
+    yy, xx = np.ogrid[:1600, :900]
+    disk = ((xx - 70) ** 2 + (yy - 810) ** 2) <= 47 ** 2
+    tex = rng.normal(140, 40, (1600, 900)).clip(35, 230).astype(np.uint8)
+    a = np.asarray(crop).copy()
+    for c in range(3):
+        a[:, :, c] = np.where(disk, tex, a[:, :, c])
+    crop = Image.fromarray(a)
+
+    got = sorted(DouyinWorker._detect_comment_avatars_arr(None, np.asarray(crop)),
+                 key=lambda p: p[1])
+    assert len(got) == 3, got
+    assert abs(got[0][0] - 180) <= 6 and abs(got[0][1] - 520) <= 6
+    assert abs(got[1][0] - 70) <= 6 and abs(got[1][1] - 810) <= 6
+    assert abs(got[2][0] - 180) <= 6 and abs(got[2][1] - 1100) <= 6
+
+
 def test_hough_avatar_fallback_when_components_merge_with_text():
     """头像与昵称粘连导致连通域漏检时，Hough 圆列兜底检出真实头像列"""
     import numpy as np
