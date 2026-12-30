@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import random
 import re
+import sys
 import threading
 import time
 from datetime import date, datetime, timedelta
@@ -2485,8 +2486,11 @@ class DouyinWorker:
             logger.warning("私信输入条检测失败，回退 VLM: %s", e)
             return None, None
 
-    def _detect_dm_inbox_arr(self, arr: np.ndarray) -> Optional[tuple[int, int]]:
-        """向量化检测「消息」会话列表面板：通过上方的灰色搜索条定位第一行会话点击点。"""
+    @staticmethod
+    def _detect_dm_inbox_bar_arr(
+        arr: np.ndarray,
+    ) -> Optional[tuple[int, int, int, int]]:
+        """检测「消息」会话列表顶部灰色搜索条，返回 (minx, miny, maxx, maxy)。"""
         h, w = arr.shape[:2]
         x0, x1 = int(w * 0.76), w
         y0, y1 = int(h * 0.09), int(h * 0.28)
@@ -2528,10 +2532,42 @@ class DouyinWorker:
         if best is None:
             return None
         _n, minx, miny, maxx, maxy = best
-        # 第一行会话紧贴搜索条下方（实测：搜索条底边 + 0.050h 处为头像/标题所在行）
-        cx = (minx + maxx) // 2
-        cy = maxy + int(h * 0.050)
-        return cx, cy
+        return minx, miny, maxx, maxy
+
+    @classmethod
+    def _detect_dm_inbox_arr(cls, arr: np.ndarray) -> Optional[tuple[int, int]]:
+        """返回第一行会话点击点（仅用于限定行区域，不假定它就是目标任务）。"""
+        h = arr.shape[:2][0]
+        bar = cls._detect_dm_inbox_bar_arr(arr)
+        if bar is None:
+            return None
+        minx, _miny, maxx, maxy = bar
+        return (minx + maxx) // 2, maxy + int(h * 0.050)
+
+    @classmethod
+    def _detect_dm_inbox_search_arr(cls, arr: np.ndarray) -> Optional[tuple[int, int]]:
+        """返回「消息」列表顶部搜索条的点击中心，用于按昵称搜索历史会话。"""
+        bar = cls._detect_dm_inbox_bar_arr(arr)
+        if bar is None:
+            return None
+        minx, miny, maxx, maxy = bar
+        return (minx + maxx) // 2, (miny + maxy) // 2
+
+    def _clear_inbox_search(
+        self, shot: str, fallback_pt: tuple[int, int],
+    ) -> None:
+        """搜索历史会话失败后清空搜索框，避免下一轮消息列表一直被关键词过滤。"""
+        try:
+            with Image.open(shot) as img:
+                arr = np.asarray(img.convert("RGB"))
+            pt = self._detect_dm_inbox_search_arr(arr) or fallback_pt
+            sx, sy = self.browser.douyin_screenshot_to_screen(*pt)
+            self._click(sx, sy, "点击消息列表搜索框清空")
+            mod = "command" if sys.platform == "darwin" else "ctrl"
+            self.action.hotkey(mod, "a", description="全选消息搜索词")
+            self.action.press_key("backspace", description="清空消息搜索词")
+        except Exception as e:
+            logger.warning("清空消息列表搜索词失败: %s", e)
 
     def _detect_dm_inbox(self, shot: str) -> Optional[tuple[int, int]]:
         """检测「消息」会话列表面板（新会话点私信后打开的是列表而非聊天窗口）。
@@ -2880,15 +2916,14 @@ class DouyinWorker:
                         list_top = 0.16
                     list_crop = (0.75, list_top, 1.0, 0.98)
                     cur_shot = shot
-                    # 历史会话可能排在列表下方：当前屏找不到就向下滚动消息列表，
-                    # 最多翻 3 页，绝不盲点第一行。
-                    for page in range(4):
-                        deadline = time.monotonic() + (
-                            max(settle * 2, 3.0) if page == 0 else max(settle, 1.5)
-                        )
+
+                    def _poll_conversation(
+                        start_shot: str, wait_seconds: float,
+                    ) -> tuple[Optional[tuple[int, int]], str]:
+                        deadline = time.monotonic() + wait_seconds
                         while True:
                             loc = self.vlm.find_douyin_conversation(
-                                cur_shot, target, crop_ratio=list_crop,
+                                start_shot, target, crop_ratio=list_crop,
                             )
                             center = loc.get("center") if isinstance(loc, dict) else None
                             if (isinstance(loc, dict) and loc.get("found")
@@ -2899,8 +2934,7 @@ class DouyinWorker:
                                     # 拦住 VLM 把搜索栏/空白区当成会话行（实测误报 y=404）。
                                     if (cand[1] >= inbox_pt[1] - 40
                                             and cand[0] >= inbox_pt[0] - 120):
-                                        target_pt = cand
-                                        break
+                                        return cand, start_shot
                                     logger.warning(
                                         "VLM 会话坐标 (%d,%d) 不在消息列表行区域(首行=%s)，继续等待",
                                         cand[0], cand[1], inbox_pt,
@@ -2908,14 +2942,43 @@ class DouyinWorker:
                                 except (TypeError, ValueError):
                                     pass
                             if time.monotonic() >= deadline:
-                                break
+                                return None, start_shot
                             time.sleep(0.4)
                             fresh_shot = self.browser.take_douyin_screenshot(
                                 filename="dy_inbox_wait.png", quiet=True,
                             )
                             if fresh_shot:
-                                cur_shot = fresh_shot
-                        if target_pt is not None or page >= 3:
+                                start_shot = fresh_shot
+
+                    # 1) 先在可见会话列表等目标异步刷新
+                    target_pt, cur_shot = _poll_conversation(cur_shot, max(settle * 2, 3.0))
+
+                    # 2) 仍找不到：用消息列表搜索框按昵称精确搜索历史会话
+                    if target_pt is None:
+                        with Image.open(cur_shot) as _img:
+                            search_pt = self._detect_dm_inbox_search_arr(
+                                np.asarray(_img.convert("RGB"))
+                            )
+                        if search_pt is not None:
+                            self._set_step(f"消息列表：搜索「{target}」...")
+                            sx, sy = self.browser.douyin_screenshot_to_screen(*search_pt)
+                            self._click(sx, sy, "点击消息列表搜索框")
+                            if self.action.type_chinese(target, description=f"搜索会话-{target}"):
+                                time.sleep(0.6)
+                                fresh_shot = self.browser.take_douyin_screenshot(
+                                    filename="dy_inbox_search.png", quiet=True,
+                                )
+                                if fresh_shot:
+                                    cur_shot = fresh_shot
+                                target_pt, cur_shot = _poll_conversation(
+                                    cur_shot, max(settle, 1.5)
+                                )
+                            if target_pt is None:
+                                self._clear_inbox_search(cur_shot, search_pt)
+
+                    # 3) 搜索框不可用或仍无结果：向下滚动消息列表最多 3 页，绝不盲点第一行
+                    for page in range(3):
+                        if target_pt is not None:
                             break
                         self._set_step(
                             f"消息列表：向下滚动查找「{target}」({page + 1}/3)..."
@@ -2939,6 +3002,9 @@ class DouyinWorker:
                         )
                         if fresh_shot:
                             cur_shot = fresh_shot
+                        target_pt, cur_shot = _poll_conversation(
+                            cur_shot, max(settle, 1.5)
+                        )
                     if target_pt is None:
                         self._inbox_locate_failures += 1
                         logger.warning(

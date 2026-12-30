@@ -720,7 +720,10 @@ def test_dm_inbox_no_blind_click_when_target_missing(monkeypatch):
 
     w._action_send_dm(str(path), "target")
     assert vlm.find_douyin_conversation.call_count >= 1
-    assert w.action.click.call_count == 0, "识别不到目标会话不应盲点"
+    assert not any(
+        "会话" in (c.kwargs.get("description") or "")
+        for c in w.action.click.call_args_list
+    ), "识别不到目标会话不应盲点会话行"
     td.cleanup()
 
 
@@ -2148,7 +2151,10 @@ def test_inbox_rejects_vlm_coord_above_first_row(monkeypatch):
     monkeypatch.setattr(dw.time, "sleep", lambda s: None)
 
     w._action_send_dm(str(path), "target")
-    assert w.action.click.call_count == 0, "首行(y=400)之上的坐标应拒绝"
+    assert not any(
+        "会话" in (c.kwargs.get("description") or "")
+        for c in w.action.click.call_args_list
+    ), "首行(y=400)之上的坐标应拒绝"
     td.cleanup()
 
 
@@ -2188,7 +2194,10 @@ def test_inbox_locate_twice_fails_moves_on(monkeypatch):
 
     for _ in range(2):
         w._action_send_dm(str(path), "target")
-    assert w.action.click.call_count == 0
+    assert not any(
+        "会话" in (c.kwargs.get("description") or "")
+        for c in w.action.click.call_args_list
+    )
     assert w._after_send is True
     assert w._pending_user == ""
     assert w._inbox_locate_failures == 0
@@ -2411,6 +2420,94 @@ def test_action_send_dm_scrolls_inbox_to_find_older_conversation(monkeypatch):
     assert w.action.scroll.call_args.args[0] < 0
     assert clicks == [(2500, 900, "点击目标用户会话")]
     assert w._from_inbox is True
+    td.cleanup()
+
+
+def test_action_send_dm_searches_inbox_before_scrolling(monkeypatch):
+    """目标不在可见列表时，先用消息搜索框按昵称查找，命中则直接打开会话"""
+    from PIL import Image, ImageDraw
+
+    class _Clock:
+        t = 0.0
+
+        def monotonic(self):
+            self.t += 0.5
+            return self.t
+
+        def sleep(self, _seconds):
+            pass
+
+    td = tempfile.TemporaryDirectory()
+    shot = str(Path(td.name) / "inbox.png")
+    img = Image.new("RGB", (3024, 1674), (30, 32, 40))
+    ImageDraw.Draw(img).rectangle((2300, 160, 2700, 220), fill=(70, 71, 80))
+    img.save(shot)
+
+    w, vlm, browser, _ = make_worker(state_seq=["dm"])
+    w.wait["inbox_settle"] = 0.1
+    w._detect_dm_input_send = lambda s: (None, None)
+    w._verify_state = lambda *a, **k: True
+    browser.take_douyin_screenshot.return_value = shot
+    monkeypatch.setattr(dw, "time", _Clock())
+    monkeypatch.setattr(
+        vlm, "find_douyin_conversation",
+        lambda s, target, crop_ratio=None: (
+            {"found": True, "center": [2500, 420]}
+            if w.action.type_chinese.call_count > 0 else {"found": False}
+        ),
+    )
+    clicks = []
+    w._click = lambda x, y, desc: clicks.append((x, y, desc))
+
+    w._action_send_dm(shot, "历史用户")
+
+    assert w.action.type_chinese.call_args.args[0] == "历史用户"
+    assert w.action.scroll.call_count == 0
+    assert w.action.hotkey.call_count == 0
+    assert (2500, 420, "点击目标用户会话") in clicks
+    td.cleanup()
+
+
+def test_action_send_dm_clears_inbox_search_when_no_result(monkeypatch):
+    """搜索无结果时清空搜索词，再回退滚动查找，避免污染下一轮列表"""
+    from PIL import Image, ImageDraw
+
+    class _Clock:
+        t = 0.0
+
+        def monotonic(self):
+            self.t += 0.5
+            return self.t
+
+        def sleep(self, _seconds):
+            pass
+
+    td = tempfile.TemporaryDirectory()
+    shot = str(Path(td.name) / "inbox.png")
+    img = Image.new("RGB", (3024, 1674), (30, 32, 40))
+    ImageDraw.Draw(img).rectangle((2300, 160, 2700, 220), fill=(70, 71, 80))
+    img.save(shot)
+
+    w, vlm, browser, _ = make_worker(state_seq=["dm"])
+    w.wait["inbox_settle"] = 0.1
+    w._detect_dm_input_send = lambda s: (None, None)
+    w._verify_state = lambda *a, **k: True
+    browser.take_douyin_screenshot.return_value = shot
+    monkeypatch.setattr(dw, "time", _Clock())
+    monkeypatch.setattr(
+        vlm, "find_douyin_conversation",
+        lambda s, target, crop_ratio=None: {"found": False},
+    )
+
+    w._action_send_dm(shot, "历史用户")
+
+    assert w.action.type_chinese.call_count == 1
+    assert w.action.hotkey.call_count == 1
+    assert w.action.scroll.call_count == 3
+    assert any(
+        "清空消息搜索词" in (c.kwargs.get("description") or (c.args[0] if c.args else ""))
+        for c in w.action.press_key.call_args_list
+    )
     td.cleanup()
 
 

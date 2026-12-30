@@ -107,6 +107,8 @@
 - **[私信] 历史会话不在消息列表第一行导致等待/发错人**：中心库去重只能覆盖程序历史，账号手动聊过的旧会话仍可能在列表下方；旧实现当前屏找不到目标就连续 2 次后跳过，不滚动消息列表，且发送前对象校验读不到昵称时放行，有误发风险。修复：消息列表按昵称查找时最多向下滚动 3 页继续找，始终不盲点第一行；从消息列表进入的会话采用严格校验，必须读到匹配昵称才发送，读不到/数字抖音号/超时一律 `failed_skipped`，主页直进 dm 仍保持放行。
   教训：历史会话顺序不可假设；宁可跳过也不要在对象不明时发送
   涉及：`core/douyin_worker.py`(_verify_dm_recipient/_action_send_dm/_detect_dm_inbox_arr) `tests/test_douyin_worker.py`(新增/更新 3 例，全量 115 passed)
+- **[私信] 消息列表搜索框按昵称查找历史会话**：老账号历史会话可能排在第几十行，仅滚动 3 页仍可能够不到。修复：`_detect_dm_inbox_search_arr` 定位搜索条；可见列表等待后仍找不到目标时，点击搜索框输入目标昵称并 VLM 定位结果行，命中才打开；搜索无结果时 `command/ctrl+A + Backspace` 清空搜索词，再回退滚动 3 页，避免污染下一轮列表。
+  涉及：`core/douyin_worker.py`(_detect_dm_inbox_bar_arr/_detect_dm_inbox_search_arr/_clear_inbox_search/_action_send_dm) `tests/test_douyin_worker.py`(新增 2 例、更新 3 例，全量 117 passed)
 
 ## v3.3.26 (2026-08-27)
 
