@@ -143,6 +143,8 @@
   涉及：`core/douyin_worker.py`(_classify_pixel_state_arr/_skip_current_video/_skip_video_without_comments/_run_real_iteration) `tests/test_douyin_worker.py`(新增 1 例，全量 138 passed)
 - **[筛选] 左下角广告视频前置跳过**：扩展视频标题 VLM 识别，依据左下角作者旁「广告」标识与橙色行动按钮推广卡片（如「测一测」「立即下载」）返回 `is_ad/ad_reason`，不写死坐标；打开评论区前命中广告则直接滑到下一条，记「`<广告视频>`」决策。真实广告截图实测命中，全量 140 passed。
   涉及：`core/vlm.py`(_PROMPT_DOUYIN_VIDEO_CAPTION/recognize_video_caption) `core/douyin_worker.py`(_passes_video_caption_filter/_skip_video_by_caption) `tests/test_douyin_worker.py`(新增 2 例)
+- **[筛选] 评论意向/排除关键词加入 LLM 语义匹配**：新增 `intent_semantic_match`（默认开启，配置页可关闭）。字面命中优先；字面未命中或需要语义排除复核时调用 VLM 判断语义相近（如「哪儿能入手」≈「怎么买」），排除词语义命中直接跳过，结果按评论文本缓存最多 200 条避免重复请求；VLM 失败回退字面结果。真实语义实测命中，全量 142 passed。
+  涉及：`core/vlm.py`(_PROMPT_DOUYIN_INTENT_MATCH/match_comment_intent) `core/douyin_worker.py`(_comment_intent_match) `backend/config/default.yaml` `frontend/src/views/Config.vue` `frontend/src/stores/config.ts` `frontend/src/api/types.ts` `tests/test_douyin_worker.py`(新增 2 例)
 
 ## v3.3.26 (2026-08-27)
 

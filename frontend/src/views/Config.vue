@@ -195,6 +195,11 @@ onMounted(() => {
               <span class="param-hint">意向关键词为空时该选项不生效</span>
             </el-form-item>
 
+            <el-form-item label="语义匹配">
+              <el-switch v-model="d.intent_semantic_match" />
+              <span class="param-hint">开启后，评论语义相近（如「哪儿能入手」≈「怎么买」）也算命中；字面命中优先</span>
+            </el-form-item>
+
             <el-form-item label="话术模板">
               <div class="template-editor">
                 <div v-if="!d.templates.length" class="template-empty">暂无话术模板，请添加一个</div>

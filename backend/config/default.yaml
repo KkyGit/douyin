@@ -2,7 +2,7 @@ app:
   version: 3.3.27
 douyin:
   message: 你好
-  search_keyword: ""
+  search_keyword: ''
   daily_limit: 150
   dedup_days: 30
   max_iterations: 100
@@ -26,8 +26,10 @@ douyin:
   intent_keywords: []
   exclude_intent_keywords: []
   intent_match_mode: any
+  intent_semantic_match: true
   video_keywords: []
-  video_exclude_keywords: []
+  video_exclude_keywords:
+  - 电影
   video_match_mode: any
   templates:
   - name: 截流话术1

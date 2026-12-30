@@ -73,6 +73,8 @@ export interface DouyinConfig {
   exclude_intent_keywords: string[]
   /** 意向关键词匹配模式 */
   intent_match_mode: 'any' | 'all'
+  /** 意向/排除关键词的字面未命中时，是否用 VLM 做语义相近判断 */
+  intent_semantic_match: boolean
   /** 视频左下角标题 + #话题 前置筛选关键词（命中任一/全部才打开评论区） */
   video_keywords: string[]
   /** 视频标题 + #话题 排除关键词（命中任一直接滑到下一个视频） */

@@ -85,6 +85,7 @@ _DEFAULT_DOUYIN_CONFIG: dict[str, Any] = {
     "intent_keywords": ["怎么买", "多少钱", "想要", "联系", "价格", "微信"],
     "exclude_intent_keywords": ["招聘", "兼职", "同行", "广告", "代发"],
     "intent_match_mode": "any",
+    "intent_semantic_match": True,
     "video_keywords": [],
     "video_exclude_keywords": [],
     "video_match_mode": "any",
@@ -209,6 +210,8 @@ class DouyinWorker:
         ).strip().lower()
         if self.intent_match_mode not in ("any", "all"):
             self.intent_match_mode = "any"
+        self.intent_semantic_match = bool(cfg.get("intent_semantic_match", True))
+        self._intent_match_cache: dict[tuple, tuple[bool, str]] = {}
 
         # 视频级前置筛选：按左下角标题 + #话题决定是否打开评论区
         self.video_keywords = [
@@ -583,30 +586,64 @@ class DouyinWorker:
 
     # ----------------- 意向筛选 / 话术模板 -----------------
 
-    def _comment_intent_match(self, comment_text: str) -> tuple[bool, str]:
-        """按配置的意向关键词筛选评论正文。
+    def _comment_intent_match(
+        self, comment_text: str, image_path: Optional[str] = None,
+    ) -> tuple[bool, str]:
+        """按配置的意向/排除关键词筛选评论正文：字面命中优先，语义相近由 VLM 兜底。
 
-        返回 (是否命中, 匹配词/原因)：
-        - 排除词命中任一 → (False, "排除:<词>")
-        - intent_keywords 为空 → (True, "")
-        - any 命中任一 → (True, 第一个命中词)
-        - all 全部命中 → (True, "全部命中")，否则 (False, "")
-        匹配统一用 casefold 子串匹配。
+        返回 (是否命中, 匹配词/原因)；语义结果按评论文本缓存，避免同屏反复调用。
         """
-        text = str(comment_text or "").casefold()
+        raw = str(comment_text or "").strip()
+        text = raw.casefold()
         for kw in self.exclude_intent_keywords:
             if kw and kw.casefold() in text:
                 return False, f"排除:{kw}"
         if not self.intent_keywords:
-            return True, ""
-        hits = [kw for kw in self.intent_keywords if kw and kw.casefold() in text]
-        if not hits:
-            return False, ""
-        if self.intent_match_mode == "all":
-            if len(hits) == len(self.intent_keywords):
-                return True, "全部命中"
-            return False, ""
-        return True, hits[0]
+            literal_ok, literal_reason = True, ""
+        else:
+            hits = [kw for kw in self.intent_keywords if kw and kw.casefold() in text]
+            if not hits:
+                literal_ok, literal_reason = False, ""
+            elif self.intent_match_mode == "all":
+                literal_ok = len(hits) == len(self.intent_keywords)
+                literal_reason = "全部命中" if literal_ok else ""
+            else:
+                literal_ok, literal_reason = True, hits[0]
+
+        need_semantic = (
+            self.intent_semantic_match
+            and image_path is not None
+            and (not literal_ok or bool(self.exclude_intent_keywords))
+        )
+        if not need_semantic:
+            return literal_ok, literal_reason
+
+        cache_key = (
+            raw, tuple(self.intent_keywords),
+            tuple(self.exclude_intent_keywords), self.intent_match_mode,
+        )
+        if cache_key in self._intent_match_cache:
+            return self._intent_match_cache[cache_key]
+
+        result = self.vlm.match_comment_intent(
+            image_path, raw, self.intent_keywords,
+            self.exclude_intent_keywords, self.intent_match_mode,
+        )
+        if not isinstance(result, dict) or result.get("error"):
+            logger.warning("评论语义筛选失败，回退字面结果: %s", result)
+            return literal_ok, literal_reason
+        exclude_kw = str(result.get("exclude_keyword") or "").strip()
+        if exclude_kw:
+            out = (False, f"语义排除:{exclude_kw}")
+        elif bool(result.get("matched")):
+            kw = str(result.get("keyword") or "").strip() or "语义相近"
+            out = (True, f"语义命中:{kw}")
+        else:
+            out = (False, "")
+        if len(self._intent_match_cache) > 200:
+            self._intent_match_cache.clear()
+        self._intent_match_cache[cache_key] = out
+        return out
 
     def _video_caption_match(self, caption_text: str) -> tuple[bool, str]:
         """按视频左下角标题 + #话题做前置关键词筛选。"""
@@ -2293,7 +2330,7 @@ class DouyinWorker:
                 c.get("comment_text") or c.get("comment") or c.get("text") or ""
             )
             # 意向筛选：不命中的用户本轮跳过，不进入候选列表
-            matched, keyword = self._comment_intent_match(comment_text)
+            matched, keyword = self._comment_intent_match(comment_text, crop_path)
             if not matched:
                 self._mark_processed(name)  # 避免同屏反复跳过
                 self._bump("intent_skipped")

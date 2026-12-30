@@ -82,6 +82,24 @@ _PROMPT_DOUYIN_NUMBERED_AVATARS = """分析这张抖音评论区截图：每个�
 - is_author：昵称旁有「作者」标签，或明显是本视频作者自评/自己回复自己时设为 true，否则 false
 - 不要输出任何坐标；只返回JSON，不要其他文字。"""
 
+# 评论意向语义匹配：字面未命中时，由 VLM 判断是否与配置关键词语义相近
+_PROMPT_DOUYIN_INTENT_MATCH = """分析这条抖音评论与给定关键词的语义关系，只返回JSON：
+{
+  "matched": true/false,
+  "keyword": "命中的意向关键词；未命中留空",
+  "exclude_keyword": "命中的排除关键词；未命中留空"
+}
+评论内容：__COMMENT__
+意向关键词：__INTENTS__
+排除关键词：__EXCLUDES__
+匹配模式：__MODE__（any=命中任一意向词，all=全部意向词都需命中）
+要求：
+- 字面命中或语义相近都算命中：如「怎么买/哪儿入手/有链接吗/想了解/多少钱/什么价/怎么订」与「价格/怎么买/想要/联系」语义相近
+- 排除词字面或语义相近都算命中排除，且排除优先
+- 不要扩大到明显无关内容；拿不准时 matched 设为 false
+- 意向关键词为空时 matched 按是否命中排除词判断
+只返回JSON，不要其他文字。"""
+
 # 编号搜索卡片：像素检测候选卡片矩形并标红编号，VLM 只选「第一行最左侧第一个视频」
 _PROMPT_DOUYIN_SEARCH_NUMBERED_CARDS = """分析这张抖音搜索结果截图：图中红色圆圈数字 1、2、3... 标出了候选视频卡片的编号。
 找出「第一行最左侧第一个真实视频封面」对应的红色编号，返回JSON：
@@ -293,6 +311,32 @@ class VLMEngine:
             except (TypeError, ValueError):
                 idx = 0
             result["index"] = idx if 1 <= idx <= count else 0
+        return result
+
+    def match_comment_intent(
+        self, screenshot_path: str | Path, comment_text: str,
+        intent_keywords: list[str], exclude_keywords: list[str],
+        match_mode: str = "any",
+    ) -> dict:
+        """VLM 语义判断评论是否与意向/排除关键词相近（字面未命中时兜底）。"""
+        if self.mode == "disabled":
+            return {"matched": False, "keyword": "", "exclude_keyword": "", "error": "VLM disabled"}
+        prompt = (_PROMPT_DOUYIN_INTENT_MATCH
+                  .replace("__COMMENT__", str(comment_text or "")[:300])
+                  .replace("__INTENTS__", "、".join(intent_keywords or []) or "（无）")
+                  .replace("__EXCLUDES__", "、".join(exclude_keywords or []) or "（无）")
+                  .replace("__MODE__", match_mode))
+        result = self._call_with_retry(
+            screenshot_path, prompt, max_width=COMMENTS_MAX_WIDTH
+        )
+        if isinstance(result, dict) and "error" not in result:
+            exclude_kw = str(result.get("exclude_keyword") or "").strip()
+            matched = bool(result.get("matched")) and not exclude_kw
+            result.update({
+                "matched": matched,
+                "keyword": "" if not matched else str(result.get("keyword") or "").strip(),
+                "exclude_keyword": exclude_kw,
+            })
         return result
 
     def recognize_video_caption(self, screenshot_path: str | Path) -> dict:

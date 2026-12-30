@@ -3240,3 +3240,43 @@ def test_vlm_recognize_video_caption_parses_ad_flag(monkeypatch):
     assert "广告" in data["ad_reason"]
 
 
+def test_comment_intent_semantic_fallback_and_cache(monkeypatch):
+    """字面未命中时由 VLM 判语义相近，并按评论文本缓存"""
+    w, vlm, _browser, _ = make_worker()
+    w.intent_keywords = ["怎么买", "价格"]
+    w.exclude_intent_keywords = []
+    w.intent_semantic_match = True
+    calls = []
+    monkeypatch.setattr(
+        vlm, "match_comment_intent",
+        lambda image, text, intents, excludes, mode: calls.append(text) or {
+            "matched": True, "keyword": "怎么买", "exclude_keyword": "",
+        },
+    )
+    first = w._comment_intent_match("哪儿能入手呀", "/tmp/crop.png")
+    second = w._comment_intent_match("哪儿能入手呀", "/tmp/crop.png")
+    assert first == (True, "语义命中:怎么买")
+    assert second == first
+    assert calls == ["哪儿能入手呀"]
+
+    monkeypatch.setattr(
+        vlm, "match_comment_intent",
+        lambda *a, **k: {"matched": False, "exclude_keyword": "同行"},
+    )
+    assert w._comment_intent_match("同行来打听一下", "/tmp/crop.png") == (False, "语义排除:同行")
+
+
+def test_vlm_match_comment_intent_parses(monkeypatch):
+    """VLM 语义匹配返回命中词/排除词"""
+    from app.core.vlm import VLMEngine
+
+    engine = object.__new__(VLMEngine)
+    engine.mode = "remote"
+    monkeypatch.setattr(
+        engine, "_call_with_retry",
+        lambda *a, **k: {"matched": True, "keyword": "怎么买", "exclude_keyword": ""},
+    )
+    data = engine.match_comment_intent("/tmp/crop.png", "有链接吗", ["怎么买"], [], "any")
+    assert data["matched"] is True and data["keyword"] == "怎么买"
+
+
