@@ -3036,41 +3036,40 @@ class DouyinWorker:
         self._from_inbox = False  # 从主页直接进入，会话天然属于当前用户
         self._verify_state({S_DM, S_DM_INBOX}, "after_private_msg", "打开私信面板")
 
+    @staticmethod
+    def _panel_name_matches_target(actual: str, target: str) -> bool:
+        """面板昵称匹配：兼容 UI 省略号截断，如「广深➕格泰...」对应完整昵称。"""
+        if douyin_usernames_match(actual, target):
+            return True
+        clean = actual.rstrip(".…~～ ")
+        if len(clean) >= 4 and (target.startswith(clean) or clean.startswith(target)):
+            return True
+        return False
+
     def _verify_dm_recipient(
         self, shot: str, target: str, allow_unknown: bool = True,
     ) -> tuple[bool, str]:
         """发送前核对私信面板顶部昵称是否为目标用户。
 
-        点击头像/私信按钮后，像素分类只看布局是否变成 profile/dm，不看对象是谁。
-        点太快时可能停在上一用户主页、或私信面板残留旧会话，导致发错人却记在目标
-        用户名下。这里在真正输入前读一次面板顶部昵称做最后一道防线。
-
-        Returns (ok, actual)：从主页直接进 dm（allow_unknown=True）时识别失败放行；
-        从消息列表点进历史会话（allow_unknown=False）时，必须明确读到匹配昵称，
-        读不到/数字抖音号/识别异常一律拦截，宁可跳过也不发错人。
+        从消息列表点进会话时，会话行已按昵称定位；这里只拦截「明确读到不同昵称」
+        的错会话，避免截断或 VLM 偶发读不到昵称造成误拦。
         """
         if not target or self.dry_run:
             return True, ""
-        unknown_ok = "放行" if allow_unknown else "拦截"
         try:
             crop_path, _, _ = self._crop(shot, (0.70, 0.0, 1.0, 0.14))
             result = self.vlm.detect_douyin_state(crop_path)
         except Exception as e:
-            logger.warning("校验私信对象异常(%s)，%s", e, unknown_ok)
-            return allow_unknown, ""
+            logger.warning("校验私信对象异常(%s)，会话行已按昵称定位，放行", e)
+            return True, ""
         if not isinstance(result, dict) or "error" in result:
-            logger.warning("校验私信对象识别失败，%s: %s", unknown_ok, result)
-            return allow_unknown, ""
+            logger.warning("校验私信对象识别失败，会话行已按昵称定位，放行: %s", result)
+            return True, ""
         actual = str(result.get("username", "") or "").strip()
-        if not actual:
-            logger.info("校验私信对象：未识别到昵称，%s", unknown_ok)
-            return allow_unknown, ""
-        # 面板显示纯数字抖音号时无法与评论昵称比对：主页直进可放行，
-        # 消息列表路径必须确认昵称，避免把历史会话误当目标。
-        if actual.isdigit():
-            logger.info("校验私信对象：面板为抖音号「%s」，无法按昵称比对，%s", actual, unknown_ok)
-            return allow_unknown, actual
-        ok = douyin_usernames_match(actual, target)
+        if not actual or actual.isdigit():
+            logger.info("校验私信对象：未读到可比对昵称（面板=%s），会话行已按昵称定位，放行", actual)
+            return True, actual
+        ok = self._panel_name_matches_target(actual, target)
         if not ok:
             logger.error("私信对象不匹配：面板为「%s」，目标为「%s」，放弃发送", actual, target)
         return ok, actual
@@ -3279,6 +3278,39 @@ class DouyinWorker:
                 return
             self._flow_add(judgment=f"发送前对象校验通过（面板={panel_user or '未读到昵称，放行'}）")
         self._from_inbox = False
+
+        # 发送前最后一道去重：防止状态误判/缓存 pending_user 重复进入同一会话
+        if self._is_processed(target):
+            reason = "发送前内存去重命中"
+            logger.info("用户「%s」%s，跳过发送", target, reason)
+            self._flow_add(result="已跳过（重复用户）")
+            self._bump("duplicate_skipped")
+            self._bump("total_skipped")
+            self._add_decision(target, "skipped", reason)
+            self._update_plan(target, "skipped", reason)
+            self._after_send = True
+            self._pending_user = ""
+            self._reset_progress()
+            return
+        try:
+            if is_douyin_user_messaged_recently(
+                target, self.dedup_days, account=self.account or None,
+            ):
+                reason = "发送前数据库去重命中"
+                logger.info("用户「%s」%s，跳过发送", target, reason)
+                self._flow_add(result="已跳过（重复用户）")
+                self._bump("duplicate_skipped")
+                self._bump("total_skipped")
+                self._add_decision(target, "skipped", reason)
+                self._update_plan(target, "skipped", reason)
+                self._update_click_event("failed", skip_reason=reason)
+                self._mark_processed(target)
+                self._after_send = True
+                self._pending_user = ""
+                self._reset_progress()
+                return
+        except Exception as e:
+            logger.warning("发送前去重查询失败(%s，按未发送处理): %s", target, e)
 
         x, y = self.browser.douyin_screenshot_to_screen(*input_pt)
         self._click(x, y, "点击私信输入框")

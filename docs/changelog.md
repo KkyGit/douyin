@@ -120,6 +120,8 @@
   涉及：`core/douyin_worker.py`(_profile_area_right/_profile_top_action_bounds/_detect_profile_dm_button_arr/_has_profile_action_pair_arr/_classify_pixel_state_arr/_action_on_profile) `tests/test_douyin_worker.py`(新增 1 例，全量 123 passed)
 - **[评论] 自评/同屏同用户重复评论未去重**：截图里主评论与两条回复均为「泡泡计划」且头像一致，旧逻辑只按数据库已发送记录去重，会连续点击自己。修复：同屏头像按 12x12 缩略图比对（相同头像归组），编号映射同时统计归一化昵称重复次数并识别 VLM `is_author`；重复头像/重复昵称/作者自评全部标记跳过，记 `duplicate_skipped` 与决策日志，不点击。
   涉及：`core/vlm.py`(_PROMPT_DOUYIN_NUMBERED_AVATARS) `core/douyin_worker.py`(_avatar_signature/_duplicate_avatar_indices/_numbered_avatar_comments/_action_pick_commenter) `tests/test_douyin_worker.py`(新增 2 例，全量 125 passed)
+- **[私信] 严格对象校验误拦与同一用户重复发送**：演示日志显示 3 个用户已进私信却不发——「广深➕格泰主理人50➕」面板昵称被截断成「广深➕格泰...」，另两位 VLM 未读到昵称，均被旧严格校验误拦；同时同一用户因状态/pending_user 复用重复发送 3 次。修复：面板昵称支持省略号前缀匹配；未读到昵称或数字抖音号时，因会话行已按目标昵称定位直接放行，仅明确读到不同昵称才拦截；发送前增加内存+数据库最后一道去重，避免重复发送。
+  涉及：`core/douyin_worker.py`(_panel_name_matches_target/_verify_dm_recipient/_action_send_dm) `tests/test_douyin_worker.py`(更新/新增 3 例，全量 127 passed)
 
 ## v3.3.26 (2026-08-27)
 

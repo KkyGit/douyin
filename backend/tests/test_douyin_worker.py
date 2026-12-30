@@ -466,7 +466,7 @@ def test_dm_send_aborts_when_recipient_mismatch(monkeypatch):
 
 
 def test_dm_send_proceeds_when_recipient_matches_or_unknown(monkeypatch):
-    """消息列表路径：昵称一致才发送；读不到/超时拦截，防止把历史会话误发"""
+    """消息列表路径：截断/未读到放行，明确读到不同昵称才拦截"""
     from PIL import Image, ImageDraw
 
     img = Image.new("RGB", (3024, 1898), (37, 38, 49))
@@ -481,8 +481,9 @@ def test_dm_send_proceeds_when_recipient_matches_or_unknown(monkeypatch):
     cases = (
         ("ming", {"state": "dm", "username": "ming.🐰"}, True),   # 归一化后一致
         ("zuohaozi198711", {"state": "dm", "username": "zuohaoziji198711"}, True),  # OCR 噪音变体 → 模糊匹配放行
-        ("ming", {"state": "dm", "username": ""}, False),         # 消息列表路径未识别到 → 拦截
-        ("ming", {"state": "dm", "error": "timeout"}, False),     # 消息列表路径识别失败 → 拦截
+        ("ming", {"state": "dm", "username": ""}, True),          # 会话行已按昵称定位 → 放行
+        ("ming", {"state": "dm", "error": "timeout"}, True),      # 识别超时 → 放行
+        ("ming", {"state": "dm", "username": "别人"}, False),     # 明确不同昵称 → 拦截
     )
     for target, result, should_send in cases:
         monkeypatch.setattr(dw, "record_douyin_message", lambda *a, **k: 1)
@@ -2359,18 +2360,22 @@ def test_close_dm_vlm_fallback_rejects_top_pin(monkeypatch):
     td.cleanup()
 
 
-def test_verify_dm_recipient_strict_for_inbox_path(monkeypatch):
-    """从消息列表点进历史会话时，读不到昵称/数字抖音号必须拦截，不能误发"""
+def test_verify_dm_recipient_allows_truncated_but_blocks_different(monkeypatch):
+    """面板昵称截断/未读到时依靠已定位的会话行放行；明确不同昵称才拦截"""
     w, vlm, _, _ = make_worker()
     w._crop = lambda shot, ratio: (shot, 0, 0)
     vlm.detect_douyin_state.side_effect = None
 
     vlm.detect_douyin_state.return_value = {"state": "dm", "username": ""}
-    assert w._verify_dm_recipient("/tmp/dy.png", "目标", allow_unknown=True) == (True, "")
-    assert w._verify_dm_recipient("/tmp/dy.png", "目标", allow_unknown=False) == (False, "")
+    assert w._verify_dm_recipient("/tmp/dy.png", "目标", allow_unknown=False) == (True, "")
 
     vlm.detect_douyin_state.return_value = {"state": "dm", "username": "1234567890"}
-    assert w._verify_dm_recipient("/tmp/dy.png", "目标", allow_unknown=False) == (False, "1234567890")
+    assert w._verify_dm_recipient("/tmp/dy.png", "目标", allow_unknown=False) == (True, "1234567890")
+
+    vlm.detect_douyin_state.return_value = {"state": "dm", "username": "广深➕格泰..."}
+    assert w._verify_dm_recipient(
+        "/tmp/dy.png", "广深➕格泰主理人50➕", allow_unknown=False
+    ) == (True, "广深➕格泰...")
 
     vlm.detect_douyin_state.return_value = {"state": "dm", "username": "别人"}
     assert w._verify_dm_recipient("/tmp/dy.png", "目标", allow_unknown=False) == (False, "别人")
@@ -2965,5 +2970,19 @@ def test_config_api_roundtrip_for_intent_and_profile_filters(monkeypatch):
     assert w.profile_filter["works_enabled"] is True
     assert w.profile_filter["followers_min"] == 100
     assert w.profile_filter["video_date_enabled"] is True
+
+
+def test_action_send_dm_pre_send_dedup_blocks_repeat(monkeypatch):
+    """发送前数据库去重命中时直接跳过，防止 pending_user 重复进入同一会话"""
+    w, _vlm, _browser, _ = make_worker()
+    monkeypatch.setattr(w, "_detect_dm_input_send", lambda s: ((2480, 1800), (2900, 1800)))
+    monkeypatch.setattr(dw, "is_douyin_user_messaged_recently", lambda *a, **k: True)
+    w._pending_user = "重复用户"
+
+    w._action_send_dm("/tmp/dy.png", "重复用户")
+
+    assert w.action.type_chinese.call_count == 0
+    assert w._stats["duplicate_skipped"] == 1
+    assert w._pending_user == ""
 
 
