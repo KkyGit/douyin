@@ -1217,10 +1217,18 @@ class DouyinWorker:
         横向大块即第一张封面，返回其正中心，避免 VLM 落到卡片边缘或空白带。
         """
         h, w = arr.shape[:2]
+        # 左上角 5x5 可能是窗口圆角黑边 [0,0,0]，会把整页都误判成封面；
+        # 用左侧 1.5% 宽的深色留白作为页面背景锚点，兼容多列大屏搜索页。
         bg = np.median(
-            arr[:max(4, int(h * 0.005)), :max(4, int(w * 0.005))].reshape(-1, 3),
+            arr[int(h * 0.12):int(h * 0.60), :max(4, int(w * 0.015))].reshape(-1, 3),
             axis=0,
         ).astype(np.int16)
+        if bg.max() < 10:
+            bg = np.median(
+                arr[int(h * 0.06):int(h * 0.10),
+                    int(w * 0.05):int(w * 0.30)].reshape(-1, 3),
+                axis=0,
+            ).astype(np.int16)
         y0, y1 = int(h * 0.10), int(h * 0.55)
         x1 = int(w * 0.95)
         roi = arr[y0:y1, :x1].astype(np.int16)
@@ -1262,7 +1270,12 @@ class DouyinWorker:
         lx, rx = runs[0]
         if rx - lx < int(w * 0.10):
             return None
-        return (lx + rx) // 2, y0 + (ct + cb) // 2
+        cx = (lx + rx) // 2
+        # 第一行最左侧卡片只可能在前 35% 宽度；更靠右的连续块是多列布局的
+        # 第二/第三张卡片，宁可交回 VLM 复核，也不能误点。
+        if cx > int(w * 0.35):
+            return None
+        return cx, y0 + (ct + cb) // 2
 
     def _detect_search_first_video(self, shot: str) -> Optional[tuple[int, int]]:
         try:
@@ -1278,7 +1291,7 @@ class DouyinWorker:
 
     def _vlm_find_search_first_video(self, shot: str) -> Optional[tuple[int, int]]:
         """VLM 裁剪复核：只在大概率含第一张封面的左上区域找，并校验坐标落在该区域内。"""
-        crop_ratio = (0.0, 0.10, 0.28, 0.50)
+        crop_ratio = (0.0, 0.10, 0.40, 0.72)
         loc = self.vlm.find_douyin_element(
             shot,
             "第一行最左侧第一个视频封面（带播放时长和点赞数的大图）的正中央，不是左上角返回箭头、不是顶部分类标签、不是相关搜索词条",

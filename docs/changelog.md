@@ -122,6 +122,8 @@
   涉及：`core/vlm.py`(_PROMPT_DOUYIN_NUMBERED_AVATARS) `core/douyin_worker.py`(_avatar_signature/_duplicate_avatar_indices/_numbered_avatar_comments/_action_pick_commenter) `tests/test_douyin_worker.py`(新增 2 例，全量 125 passed)
 - **[私信] 严格对象校验误拦与同一用户重复发送**：演示日志显示 3 个用户已进私信却不发——「广深➕格泰主理人50➕」面板昵称被截断成「广深➕格泰...」，另两位 VLM 未读到昵称，均被旧严格校验误拦；同时同一用户因状态/pending_user 复用重复发送 3 次。修复：面板昵称支持省略号前缀匹配；未读到昵称或数字抖音号时，因会话行已按目标昵称定位直接放行，仅明确读到不同昵称才拦截；发送前增加内存+数据库最后一道去重，避免重复发送。
   涉及：`core/douyin_worker.py`(_panel_name_matches_target/_verify_dm_recipient/_action_send_dm) `tests/test_douyin_worker.py`(更新/新增 3 例，全量 127 passed)
+- **[搜索] 大屏多列搜索结果误点后面卡片、首视频迟迟打不开**：旧 `_detect_search_first_video_arr` 用左上角 5x5 估背景，窗口圆角黑边 `[0,0,0]` 让深色占位卡也被当成封面，实测返回第三张卡 `(1436,644)`；VLM 兜底裁剪仅到 0.50h，又把第一张高卡片中心 `(539,916)` 判为越界。修复：改用左侧 1.5% 深色留白作为背景锚点，只接受横坐标 ≤0.35w 的最左连续块；VLM 左侧裁剪扩大到 `(0.0,0.10,0.40,0.72)`。大屏真实截图现命中第一张封面 `(317,644)`。
+  涉及：`core/douyin_worker.py`(_detect_search_first_video_arr/_vlm_find_search_first_video) `tests/test_douyin_worker.py`(新增 2 例，全量 129 passed)
 
 ## v3.3.26 (2026-08-27)
 

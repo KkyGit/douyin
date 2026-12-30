@@ -2986,3 +2986,33 @@ def test_action_send_dm_pre_send_dedup_blocks_repeat(monkeypatch):
     assert w._pending_user == ""
 
 
+def test_detect_search_first_video_wide_multicolumn_with_black_corner():
+    """大屏多列搜索页左上角是黑角时，仍按左侧背景锚点选第一张封面而非第三张"""
+    import numpy as np
+
+    arr = np.full((1674, 3024, 3), (22, 24, 31), dtype=np.uint8)
+    arr[:5, :5] = 0  # 窗口圆角黑边
+    arr[370:900, 60:600] = (160, 140, 120)     # 第一张卡片
+    arr[370:900, 650:1100] = (140, 120, 100)   # 第二张卡片
+    arr[370:900, 1250:1780] = (32, 34, 44)     # 未加载的深色占位卡
+
+    w, *_ = make_worker()
+    pos = w._detect_search_first_video_arr(arr)
+    assert pos is not None
+    assert 250 <= pos[0] <= 400 and 500 <= pos[1] <= 800
+
+
+def test_vlm_find_search_first_video_accepts_tall_first_card(monkeypatch, tmp_path: Path):
+    """VLM 左侧裁剪区覆盖高卡片时，接受第一张封面中心而不是判越界"""
+    from PIL import Image
+
+    shot = tmp_path / "grid.png"
+    Image.new("RGB", (3024, 1674), (22, 24, 31)).save(shot)
+    w, vlm, _browser, _ = make_worker()
+    monkeypatch.setattr(
+        vlm, "find_douyin_element",
+        lambda s, desc, crop_ratio=None: {"found": True, "center": [539, 916]},
+    )
+    assert w._vlm_find_search_first_video(str(shot)) == (539, 916)
+
+
