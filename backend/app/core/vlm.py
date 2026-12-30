@@ -66,6 +66,21 @@ _PROMPT_DOUYIN_COMMENTS = """分析这张抖音评论区截图，从上到下识
 - 昵称识别不准时按看到的原样返回，识别不到头像的条目跳过
 只返回JSON，不要其他文字。"""
 
+# 编号头像映射：坐标由像素检测确定，VLM 只负责把红色编号映射到右侧昵称
+_PROMPT_DOUYIN_NUMBERED_AVATARS = """分析这张抖音评论区截图：每个圆形头像右上角都有一个红底白字的数字编号（1、2、3...），数字标在哪个头像上，就代表该条评论/回复的头像编号。
+只识别带编号的头像右侧紧邻的昵称与评论正文，返回JSON：
+{
+  "avatars": [
+    {"index": 1, "username": "该编号头像对应的昵称", "comment_text": "评论正文"}
+  ]
+}
+要求：
+- index 必须是图中实际看到的红色数字编号（整数），不要猜测未出现的编号
+- username 是编号头像右侧该条评论或回复的发布者昵称，忽略「作者」标签、广告与无关文字
+- 缩进回复同样带编号，按对应编号输出
+- comment_text 识别不到时留空字符串 ""
+- 不要输出任何坐标；只返回JSON，不要其他文字。"""
+
 # 在私信「消息」列表里定位指定用户的会话行（避免盲点第一行误发旧会话）
 _PROMPT_DOUYIN_FIND_CONVERSATION = """分析这张抖音私信会话列表截图（只包含会话行，没有顶部搜索框），从上到下读取每条会话的昵称，找到昵称为「{target}」的那条会话，返回JSON：
 {{
@@ -204,6 +219,45 @@ class VLMEngine:
                 item["comment_text"] = str(item.get("comment_text") or "")
                 kept.append(item)
             result["comments"] = kept
+        return result
+
+    def recognize_numbered_avatars(
+        self, screenshot_path: str | Path, count: int,
+    ) -> dict:
+        """把图中红色数字编号映射到评论者昵称（坐标由像素检测给出，VLM 不输出坐标）
+
+        Returns:
+            {"avatars": [{"index": 1, "username": ..., "comment_text": ...}, ...]}
+            失败时含 "error"
+        """
+        if self.mode == "disabled":
+            return {"avatars": [], "error": "VLM disabled"}
+        result = self._call_with_retry(
+            screenshot_path, _PROMPT_DOUYIN_NUMBERED_AVATARS,
+            max_width=COMMENTS_MAX_WIDTH,
+        )
+        if isinstance(result, dict):
+            items = result.get("avatars")
+            if items is None:
+                items = result.get("comments")
+            if isinstance(items, list):
+                kept: list[dict] = []
+                for c in items:
+                    if not isinstance(c, dict):
+                        continue
+                    try:
+                        idx = int(c.get("index"))
+                    except (TypeError, ValueError):
+                        continue
+                    if not (1 <= idx <= count):
+                        continue
+                    item = dict(c)
+                    item["index"] = idx
+                    item["username"] = str(item.get("username") or "").strip()
+                    item["comment_text"] = str(item.get("comment_text") or "")
+                    if item["username"]:
+                        kept.append(item)
+                result["avatars"] = kept
         return result
 
     def recognize_douyin_profile_info(

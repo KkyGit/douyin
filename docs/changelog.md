@@ -109,6 +109,9 @@
   涉及：`core/douyin_worker.py`(_verify_dm_recipient/_action_send_dm/_detect_dm_inbox_arr) `tests/test_douyin_worker.py`(新增/更新 3 例，全量 115 passed)
 - **[私信] 消息列表搜索框按昵称查找历史会话**：老账号历史会话可能排在第几十行，仅滚动 3 页仍可能够不到。修复：`_detect_dm_inbox_search_arr` 定位搜索条；可见列表等待后仍找不到目标时，点击搜索框输入目标昵称并 VLM 定位结果行，命中才打开；搜索无结果时 `command/ctrl+A + Backspace` 清空搜索词，再回退滚动 3 页，避免污染下一轮列表。
   涉及：`core/douyin_worker.py`(_detect_dm_inbox_bar_arr/_detect_dm_inbox_search_arr/_clear_inbox_search/_action_send_dm) `tests/test_douyin_worker.py`(新增 2 例、更新 3 例，全量 117 passed)
+- **[评论] 展开回复后 VLM 头像坐标漂移导致漏点**：旧逻辑把 VLM 的 `avatar_center` 与像素头像列做最近邻配对，偏差超过 `max(90,0.12h)` 就跳过；从机实测展开后 VLM 仍返回偏上坐标，「He越越/辰辰」偏差 223~456px 被漏点。修复：改为「像素定坐标 + 编号认名」——像素检测头像后在右上角画红色编号，VLM 只返回 `编号→昵称`，程序按对应像素圆心点击，不再对编号结果做容差过滤；编号识别失败时回退旧坐标识别。
+  教训：坐标以像素检测为准，VLM 只做语义认名，避免用不可靠坐标反过来筛选确定性坐标
+  涉及：`core/vlm.py`(_PROMPT_DOUYIN_NUMBERED_AVATARS/recognize_numbered_avatars) `core/douyin_worker.py`(_annotate_comment_avatars/_numbered_avatar_comments/_action_pick_commenter) `tests/test_douyin_worker.py`(新增 3 例，全量 120 passed)
 
 ## v3.3.26 (2026-08-27)
 

@@ -2698,3 +2698,100 @@ def test_user_flow_log_contains_nickname_button_decision_message(caplog):
     assert "结果=已发送" in last
 
 
+def test_vlm_recognize_numbered_avatars_filters_invalid(monkeypatch):
+    """编号头像识别只保留有效编号与非空昵称，失败时返回 error"""
+    from app.core.vlm import VLMEngine
+
+    engine = object.__new__(VLMEngine)
+    engine.mode = "remote"
+    monkeypatch.setattr(
+        engine, "_call_with_retry",
+        lambda *a, **k: {"avatars": [
+            {"index": "1", "username": "He越越", "comment_text": "好评"},
+            {"index": 2, "username": "   "},
+            {"index": 9, "username": "越界"},
+            {"index": 3, "username": "辰辰"},
+        ]},
+    )
+    got = engine.recognize_numbered_avatars("/tmp/dy_avatar_labels.png", 3)
+    assert got["avatars"] == [
+        {"index": 1, "username": "He越越", "comment_text": "好评"},
+        {"index": 3, "username": "辰辰", "comment_text": ""},
+    ]
+
+
+def test_annotate_comment_avatars_and_numbered_mapping(tmp_path: Path):
+    """编号标记画在像素头像右上角，编号→昵称映射转换为确定性像素坐标"""
+    import numpy as np
+    from PIL import Image
+
+    crop_path = tmp_path / "crop.png"
+    Image.fromarray(np.full((1674, 908, 3), 30, dtype=np.uint8)).save(crop_path)
+    avatars = [(100, 755), (100, 1128), (243, 1463)]
+    out_path = DouyinWorker._annotate_comment_avatars(
+        str(crop_path), avatars, str(tmp_path / "labeled.png")
+    )
+    with Image.open(out_path) as img:
+        assert img.size == (908, 1674)
+        # 编号 1 的红底圆应出现在第一个头像右上角
+        assert img.getpixel((116, 737))[:2] == (220, 40)
+
+    comments = DouyinWorker._numbered_avatar_comments(
+        {"avatars": [
+            {"index": 1, "username": "He越越"},
+            {"index": 2, "username": "辰辰"},
+            {"index": 3, "username": "奶罐"},
+            {"index": 8, "username": "无效"},
+        ]},
+        avatars,
+    )
+    assert [c["username"] for c in comments] == ["He越越", "辰辰", "奶罐"]
+    assert [c["avatar_center"] for c in comments] == [
+        [100, 755], [100, 1128], [243, 1463]
+    ]
+    assert all(c["_pixel_avatar"] is True for c in comments)
+
+
+def test_action_pick_commenter_uses_numbered_pixel_centers(monkeypatch, tmp_path: Path):
+    """展开后 VLM 旧坐标漂移时，编号映射仍按像素圆心点击所有新露出的头像"""
+    import numpy as np
+    from PIL import Image
+
+    crop_path = tmp_path / "crop.png"
+    Image.fromarray(np.full((1674, 908, 3), 30, dtype=np.uint8)).save(crop_path)
+    avatars = [(100, 755), (100, 1128), (100, 1463)]
+
+    w, vlm, browser, _ = make_worker(dry_run=True)
+    monkeypatch.setattr(w, "_wait_for_comments_loaded", lambda s: s)
+    monkeypatch.setattr(w, "_disable_autoplay_if_on", lambda s: None)
+    monkeypatch.setattr(w, "_pause_video_if_playing", lambda s, **k: None)
+    monkeypatch.setattr(w, "_crop", lambda s, ratio: (str(crop_path), 2116, 0))
+    monkeypatch.setattr(w, "_detect_comment_avatars", lambda path: avatars)
+    monkeypatch.setattr(w, "_verify_state", lambda *a, **k: True)
+    vlm.recognize_numbered_avatars.side_effect = None
+    vlm.recognize_numbered_avatars.return_value = {"avatars": [
+        {"index": 1, "username": "He越越"},
+        {"index": 2, "username": "辰辰"},
+        {"index": 3, "username": "奶罐"},
+    ]}
+    vlm.recognize_douyin_comments.side_effect = AssertionError("不应回退旧坐标识别")
+    clicks = []
+    processed: set[str] = set()
+    w._click = lambda x, y, desc: clicks.append((x, y, desc))
+    monkeypatch.setattr(
+        dw, "is_douyin_user_messaged_recently",
+        lambda name, days, account=None: name in processed,
+    )
+
+    for _ in range(3):
+        w._action_pick_commenter(str(crop_path))
+        processed.add(w._pending_user)
+
+    assert clicks == [
+        (2216, 755, "点击头像-He越越"),
+        (2216, 1128, "点击头像-辰辰"),
+        (2216, 1463, "点击头像-奶罐"),
+    ]
+    assert vlm.recognize_douyin_comments.call_count == 0
+
+

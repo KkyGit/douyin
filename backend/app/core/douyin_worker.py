@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from app.core.action import ActionExecutor
 from app.core.browser import BrowserController
@@ -1921,6 +1921,57 @@ class DouyinWorker:
             return False
         return all(abs(x - y) <= tol for x, y in zip(a, b))
 
+    @staticmethod
+    def _annotate_comment_avatars(
+        crop_path: str, avatars: list[tuple[int, int]], out_path: str,
+    ) -> str:
+        """给像素检测到的每个头像右上角加红色编号，交给 VLM 只认昵称不报坐标。"""
+        with Image.open(crop_path) as img:
+            canvas = img.convert("RGB")
+        draw = ImageDraw.Draw(canvas)
+        for idx, (ax, ay) in enumerate(avatars, 1):
+            bx, by, r = ax + 16, ay - 18, 14
+            draw.ellipse(
+                (bx - r, by - r, bx + r, by + r),
+                fill=(220, 40, 40), outline=(255, 255, 255), width=2,
+            )
+            text = str(idx)
+            draw.text((bx - 5 * len(text), by - 8), text, fill=(255, 255, 255))
+        canvas.save(out_path)
+        return out_path
+
+    @staticmethod
+    def _numbered_avatar_comments(
+        result: dict, avatars: list[tuple[int, int]],
+    ) -> list[dict]:
+        """把 VLM 的「编号→昵称」映射转换成带确定性像素坐标的评论列表。"""
+        if not isinstance(result, dict) or result.get("error") or not avatars:
+            return []
+        items = result.get("avatars")
+        if items is None:
+            items = result.get("comments")
+        if not isinstance(items, list):
+            return []
+        out: list[dict] = []
+        for c in items:
+            if not isinstance(c, dict):
+                continue
+            try:
+                idx = int(c.get("index"))
+            except (TypeError, ValueError):
+                continue
+            name = str(c.get("username") or "").strip()
+            if not (1 <= idx <= len(avatars)) or not name:
+                continue
+            ax, ay = avatars[idx - 1]
+            out.append({
+                "username": name,
+                "avatar_center": [int(ax), int(ay)],
+                "comment_text": str(c.get("comment_text") or ""),
+                "_pixel_avatar": True,
+            })
+        return out
+
     def _action_pick_commenter(self, shot: str) -> None:
         """comments：识别评论者，挑一个未私信过的，点其头像"""
         # 当前视频处理到上限 → 切下一个视频，不在本视频继续滚动评论
@@ -1964,27 +2015,49 @@ class DouyinWorker:
             comments = [dict(c) for c in self._comments_cache[1]]
             logger.info("评论识别命中缓存（同屏 %d 个头像，跳过 VLM）", len(avatars_key))
         else:
-            result = self.vlm.recognize_douyin_comments(crop_path)
-            comments = result.get("comments", []) if isinstance(result, dict) else []
-            if not comments and detected:
-                logger.warning("检测到 %d 个头像但评论识别为空，重试一次 VLM", len(detected))
+            # 优先「像素头像 + 红色编号 → VLM 只认昵称」：坐标由像素检测确定性给出，
+            # 避免展开回复后 VLM avatar_center 漂移超过容差导致漏点展开出来的用户。
+            comments: list[dict] = []
+            if detected:
+                try:
+                    labeled_path = self._annotate_comment_avatars(
+                        crop_path, detected,
+                        str(Path(crop_path).with_name("dy_avatar_labels.png")),
+                    )
+                    numbered = self.vlm.recognize_numbered_avatars(
+                        labeled_path, len(detected)
+                    )
+                    comments = self._numbered_avatar_comments(numbered, detected)
+                    if comments:
+                        logger.info("编号头像映射成功: %d 个", len(comments))
+                except Exception as e:
+                    logger.warning("编号头像识别失败，回退坐标识别: %s", e)
+            if not comments:
                 result = self.vlm.recognize_douyin_comments(crop_path)
                 comments = result.get("comments", []) if isinstance(result, dict) else []
+                if not comments and detected:
+                    logger.warning("检测到 %d 个头像但评论识别为空，重试一次 VLM", len(detected))
+                    result = self.vlm.recognize_douyin_comments(crop_path)
+                    comments = result.get("comments", []) if isinstance(result, dict) else []
             if not comments:
                 logger.info("评论面板未识别到用户，向下滚动加载更多")
                 self._scroll_comments()
                 self._note_no_progress()
                 return
-            # 缓存原始识别结果（头像列坐标 key -> 昵称+归一化坐标），下次同屏直接复用
+            # 缓存原始识别结果（头像列坐标 key -> 昵称+坐标），下次同屏直接复用
             self._comments_cache = (list(avatars_key), [dict(c) for c in comments])
 
-        # VLM 返回的 avatar_center 是 0~1000 归一化坐标（误差也大），且可能包含被顶部
-        # 裁掉一半、头像列检测不到的评论；因此换算成像素后按 y 最近邻匹配头像列检测结果，
-        # 匹配不上的评论直接跳过——不能按序号覆盖（少检一个头像会整列错位点到别人）。
-        # 缓存的也是这份原始结果，头像列相同 → 配对结果相同，逻辑幂等。
+        # 编号头像映射已经使用像素圆心，直接采信，不再按容差剔除；
+        # 旧坐标识别路径仍走最近邻配对兜底，不能按序号覆盖（少检一个会整列错位）。
         paired: list[dict] = []
         for c in comments:
             cc = dict(c)
+            if cc.pop("_pixel_avatar", False):
+                center = cc.get("avatar_center")
+                if isinstance(center, (list, tuple)) and len(center) == 2:
+                    cc["avatar_center"] = [int(center[0]), int(center[1])]
+                    paired.append(cc)
+                continue
             center = cc.get("avatar_center")
             try:
                 rx, ry = float(center[0]), float(center[1])
