@@ -3199,3 +3199,44 @@ def test_video_without_comment_button_skips_directly(monkeypatch):
     assert w._stats["intent_skipped"] == 1
 
 
+def test_ad_video_skips_before_opening_comments(monkeypatch):
+    """左下角有「广告」标识/推广卡片时，即使有评论按钮也不打开评论区"""
+    w, vlm, _browser, _ = make_worker()
+    monkeypatch.setattr(w, "_classify_pixel_state", lambda s: None)
+    monkeypatch.setattr(w, "_detect_feed_comment_icon", lambda s: (1780, 640))
+    vlm.recognize_video_caption.return_value = {
+        "title": "国际标准智商测试，测试你的智商有多高？",
+        "author": "芯愿科技",
+        "is_ad": True,
+        "ad_reason": "左下角作者昵称旁有「广告」标识，且左下角出现橙色「测一测」推广卡片",
+    }
+    open_calls, scroll_calls = [], []
+    w._action_open_comments = lambda s: open_calls.append(s)
+    w._scroll_feed_to_next_video = lambda: scroll_calls.append(1)
+
+    w._run_real_iteration(1)
+
+    assert open_calls == []
+    assert scroll_calls == [1]
+    assert w._stats["intent_skipped"] == 1
+    assert any(d["reason"].startswith("广告:") for d in w._decisions)
+
+
+def test_vlm_recognize_video_caption_parses_ad_flag(monkeypatch):
+    """VLM 视频标题识别保留广告标记与依据"""
+    from app.core.vlm import VLMEngine
+
+    engine = object.__new__(VLMEngine)
+    engine.mode = "remote"
+    monkeypatch.setattr(
+        engine, "_call_with_retry",
+        lambda *a, **k: {
+            "title": "国际标准智商测试", "author": "芯愿科技",
+            "is_ad": True, "ad_reason": "作者旁有「广告」标识",
+        },
+    )
+    data = engine.recognize_video_caption("/tmp/ad.png")
+    assert data["is_ad"] is True
+    assert "广告" in data["ad_reason"]
+
+

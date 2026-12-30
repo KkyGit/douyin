@@ -107,14 +107,19 @@ _PROMPT_DOUYIN_FIND_CONVERSATION = """分析这张抖音私信会话列表截图
 只返回JSON，不要其他文字。"""
 
 # 视频级前置筛选：读取左下角视频标题与 #话题，不写死屏幕坐标
-_PROMPT_DOUYIN_VIDEO_CAPTION = """分析这张抖音视频页面截图，只读取视频画面左下角的视频标题以及紧随其后的 #话题标签，返回JSON：
+_PROMPT_DOUYIN_VIDEO_CAPTION = """分析这张抖音视频页面截图，读取左下角视频标题、#话题，并判断是否为广告，返回JSON：
 {
   "title": "左下角视频标题正文",
   "topics": ["旅游出行", "富游中国"],
-  "text": "标题正文 #旅游出行 #富游中国"
+  "text": "标题正文 #旅游出行 #富游中国",
+  "author": "左下角作者昵称",
+  "is_ad": false,
+  "ad_reason": ""
 }
 要求：
-- 只识别左下角视频标题和标题下方的 #话题，忽略顶部搜索框、作者昵称、发布日期、弹幕、画面内字幕、评论文字、右侧悬浮话题和底部弹幕输入框
+- 只依据左下角作者/标题区域和左下角推广卡片判断：作者昵称旁出现「广告」标识，或左下角出现带橙色/高亮行动按钮（如「测一测」「立即下载」「去下载」「领取」「了解详情」）的推广卡片，视为广告，is_ad 设为 true，ad_reason 写明依据
+- 普通视频哪怕画面中有测试题、商品展示或评论讨论，只要左下角没有「广告」标识或推广卡片，is_ad 必须为 false
+- 只识别左下角视频标题和 #话题，忽略顶部搜索框、发布日期、弹幕、画面中央字幕、评论文字、右侧悬浮话题和底部弹幕输入框
 - topics 去掉开头的 # 号，只保留话题文字；没有话题时返回空数组
 - text 为标题与话题合并后的完整可检索文本；识别不到时 title/topics/text 均为空
 只返回JSON，不要其他文字。"""
@@ -307,7 +312,13 @@ class VLMEngine:
             text = str(result.get("text") or "").strip()
             if not text:
                 text = " ".join([title] + [f"#{t}" for t in topics]).strip()
-            result.update({"title": title, "topics": topics, "text": text})
+            author = str(result.get("author") or "").strip()
+            is_ad = bool(result.get("is_ad"))
+            ad_reason = str(result.get("ad_reason") or "").strip()
+            result.update({
+                "title": title, "topics": topics, "text": text,
+                "author": author, "is_ad": is_ad, "ad_reason": ad_reason,
+            })
         return result
 
     def recognize_douyin_profile_info(

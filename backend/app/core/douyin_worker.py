@@ -626,12 +626,16 @@ class DouyinWorker:
         return True, f"视频命中:{hits[0]}"
 
     def _passes_video_caption_filter(self, shot: str) -> tuple[bool, str]:
-        """开启视频关键词时，用 VLM 实时读取标题+#话题；识别失败时放行避免卡死。"""
-        if not self.video_keywords and not self.video_exclude_keywords:
-            return True, ""
+        """用 VLM 实时读取左下角标题/#话题并判广告；识别失败时放行避免卡死。"""
         result = self.vlm.recognize_video_caption(shot)
         if not isinstance(result, dict) or result.get("error"):
-            logger.warning("视频标题/话题识别失败，按不过滤放行: %s", result)
+            logger.warning("视频标题/广告识别失败，按不过滤放行: %s", result)
+            return True, ""
+        if bool(result.get("is_ad")):
+            reason = str(result.get("ad_reason") or "").strip() or "左下角出现广告标识"
+            logger.info("广告视频跳过，不打开评论区: %s", reason)
+            return False, f"广告:{reason}"
+        if not self.video_keywords and not self.video_exclude_keywords:
             return True, ""
         text = str(result.get("text") or "").strip()
         if not text:
@@ -655,8 +659,9 @@ class DouyinWorker:
         self._comments_cache = None
 
     def _skip_video_by_caption(self, reason: str) -> None:
-        """视频标题/#话题关键词不符：不打开评论区。"""
-        self._skip_current_video(reason, "<视频标题筛选>")
+        """广告或视频标题/#话题关键词不符：不打开评论区。"""
+        tag = "<广告视频>" if reason.startswith("广告") else "<视频标题筛选>"
+        self._skip_current_video(reason, tag)
 
     def _skip_video_without_comments(self, reason: str = "未检出右侧评论按钮") -> None:
         """直播/横屏/特殊视频没有评论入口：不打开评论区，直接下一个。"""

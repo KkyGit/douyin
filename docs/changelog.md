@@ -141,6 +141,8 @@
   涉及：`core/vlm.py`(_PROMPT_DOUYIN_VIDEO_CAPTION/recognize_video_caption) `core/douyin_worker.py`(_video_caption_match/_passes_video_caption_filter/_skip_video_by_caption/_scroll_feed_to_next_video/_run_real_iteration) `backend/config/default.yaml` `frontend/src/views/Config.vue` `frontend/src/stores/config.ts` `frontend/src/api/types.ts` `tests/test_douyin_worker.py`(新增 2 例，全量 137 passed)
 - **[视频] 无右侧评论按钮的直播/特殊视频直接跳过**：直播或横屏画面没有右侧评论操作列，旧逻辑单个灰色主页私信按钮会把直播误判成 `profile` 并乱点。修复：主页灰按钮单独判 `profile` 时必须同时存在左上角返回箭头；像素未命中且 VLM 判为 `feed/other/live` 时，若动态操作栏未检出评论气泡，则不点任何控件，直接滑到下一条视频（不影响「发布日期返回主页」流程）。
   涉及：`core/douyin_worker.py`(_classify_pixel_state_arr/_skip_current_video/_skip_video_without_comments/_run_real_iteration) `tests/test_douyin_worker.py`(新增 1 例，全量 138 passed)
+- **[筛选] 左下角广告视频前置跳过**：扩展视频标题 VLM 识别，依据左下角作者旁「广告」标识与橙色行动按钮推广卡片（如「测一测」「立即下载」）返回 `is_ad/ad_reason`，不写死坐标；打开评论区前命中广告则直接滑到下一条，记「`<广告视频>`」决策。真实广告截图实测命中，全量 140 passed。
+  涉及：`core/vlm.py`(_PROMPT_DOUYIN_VIDEO_CAPTION/recognize_video_caption) `core/douyin_worker.py`(_passes_video_caption_filter/_skip_video_by_caption) `tests/test_douyin_worker.py`(新增 2 例)
 
 ## v3.3.26 (2026-08-27)
 
