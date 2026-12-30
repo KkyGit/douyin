@@ -60,7 +60,7 @@ function normalizeProfileFilter(data?: Partial<ProfileFilterConfig>): ProfileFil
 
 const DEFAULT_DOUYIN: DouyinConfig = {
   message: '你好，方便聊聊吗？',
-  search_keyword: '单身奶爸',
+  search_keyword: '',
   daily_limit: 80,
   dedup_days: 7,
   max_iterations: 100,

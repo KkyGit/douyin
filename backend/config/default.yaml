@@ -2,7 +2,7 @@ app:
   version: 3.3.27
 douyin:
   message: 你好
-  search_keyword: 单身奶爸
+  search_keyword: ""
   daily_limit: 150
   dedup_days: 30
   max_iterations: 100

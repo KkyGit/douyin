@@ -311,7 +311,7 @@ onMounted(() => {
           </template>
           <el-form label-width="120px" class="param-form">
             <el-form-item label="默认搜索关键词">
-              <el-input v-model="d.search_keyword" placeholder="单身奶爸" clearable />
+              <el-input v-model="d.search_keyword" placeholder="留空则不检索" clearable />
               <span class="param-hint">任务启动时的默认检索词；留空则不搜索，直接在当前视频流开始</span>
             </el-form-item>
             <el-form-item label="每日私信上限">

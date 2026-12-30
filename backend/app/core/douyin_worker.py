@@ -81,7 +81,7 @@ _EXPAND_REPLY_DESC = (
 
 _DEFAULT_DOUYIN_CONFIG: dict[str, Any] = {
     "message": "你好",
-    "search_keyword": "单身奶爸",
+    "search_keyword": "",
     "intent_keywords": ["怎么买", "多少钱", "想要", "联系", "价格", "微信"],
     "exclude_intent_keywords": ["招聘", "兼职", "同行", "广告", "代发"],
     "intent_match_mode": "any",

@@ -21,7 +21,7 @@ const maxIterations = ref(100)
 // 默认取后台配置的搜索关键词；用户手动改过则以输入值为准（清空则不检索）
 const keywordOverride = ref<string | null>(null)
 const searchKeyword = computed({
-  get: () => keywordOverride.value ?? config.config?.douyin.search_keyword ?? '单身奶爸',
+  get: () => keywordOverride.value ?? config.config?.douyin.search_keyword ?? '',
   set: (v: string) => { keywordOverride.value = v },
 })
 const initialLoading = ref(true)

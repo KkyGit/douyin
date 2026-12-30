@@ -134,6 +134,8 @@
   涉及：`core/douyin_worker.py`(_action_open_comments/_action_pick_commenter) `core/vlm.py` `tests/test_douyin_worker.py`(更新 3 例，全量 135 passed)
 - **[前端] 新增「从当前视频开始」快捷启动**：控制台和总览页增加按钮，点击时仅把本次 `keywordOverride` 置空（不改后台默认搜索配置），走原启动确认流程并传 `search_keyword: ""`，跳过首页搜索直接从当前视频详情页点评论开始；适用于已在视频页或评论区演示。
   涉及：`frontend/src/views/Monitor.vue` `frontend/src/views/Dashboard.vue`
+- **[配置] 搜索关键词初始置空**：后端 `default.yaml` 与 `_DEFAULT_DOUYIN_CONFIG`、前端 `stores/config.ts` 及 Monitor/Dashboard fallback 均不再预填「单身奶爸」，启动后默认从当前视频页直接点评论开始；需要搜索时再手动输入关键词。配置页 placeholder 改为「留空则不检索」。
+  涉及：`backend/config/default.yaml` `backend/app/core/douyin_worker.py` `frontend/src/stores/config.ts` `frontend/src/views/Monitor.vue` `frontend/src/views/Dashboard.vue` `frontend/src/views/Config.vue`
 
 ## v3.3.26 (2026-08-27)
 
