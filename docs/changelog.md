@@ -5,6 +5,9 @@
 
 ## v3.3.27 (2026-12-28)
 
+- **[去重] 收敛为纯抖音号判重，移除头像签名身份键**：全零/低方差头像签名落库曾导致后续用户被误判重复、点进主页立即退出；现移除 `avatar_sig` 的落库、索引与判重逻辑，判重只用 `douyin_uid`（uid 不可读时回退昵称），并给 `_pending_uid` 绑定当前 `_pending_user`、换用户与返回评论区时清理，杜绝跨用户串号。
+  涉及：`database.py` `douyin_worker.py` `tests/test_douyin_worker.py`（新增 1 例）
+
 - **[去重] 抖音号误读校验**：`normalize_douyin_uid` 拒绝带「万/千/k/w/.」等数量单位的文本；Worker `_sanitize_profile_uid` 拒绝与同页作品/关注/粉丝/获赞数相同的抖音号，避免 VLM 把统计数字误当身份主键污染去重，失败时回退头像签名/昵称。
   涉及：`database.py` `douyin_worker.py` `tests/test_douyin_worker.py`（新增 1 例）
 

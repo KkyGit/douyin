@@ -38,7 +38,6 @@ CREATE TABLE IF NOT EXISTS douyin_click_events (
     username TEXT NOT NULL,
     normalized_username TEXT,
     douyin_uid TEXT,
-    avatar_sig TEXT,
     avatar_x INTEGER,
     avatar_y INTEGER,
     comment_text TEXT,
@@ -59,7 +58,6 @@ CREATE TABLE IF NOT EXISTS douyin_messages (
     username TEXT NOT NULL,
     normalized_username TEXT,
     douyin_uid TEXT,
-    avatar_sig TEXT,
     panel_username TEXT,
     message TEXT,
     status TEXT DEFAULT 'sent',
@@ -106,8 +104,6 @@ CREATE INDEX IF NOT EXISTS idx_douyin_messages_account
     ON douyin_messages(account);
 CREATE INDEX IF NOT EXISTS idx_douyin_messages_uid
     ON douyin_messages(account, douyin_uid);
-CREATE INDEX IF NOT EXISTS idx_douyin_messages_avatar_sig
-    ON douyin_messages(account, avatar_sig);
 CREATE INDEX IF NOT EXISTS idx_douyin_click_events_uid
     ON douyin_click_events(account, douyin_uid);
 -- 多机汇总幂等键：本机数据 sync_key 为 NULL，从机上报按 machine_id:table:remote_id 去重
@@ -125,7 +121,6 @@ _DOUYIN_CLICK_MIGRATION_COLUMNS = {
     "intent_keyword": "TEXT",
     "template_name": "TEXT",
     "douyin_uid": "TEXT",
-    "avatar_sig": "TEXT",
 }
 
 # 老版本 douyin_messages 缺少的列 -> SQLite 列定义
@@ -145,7 +140,6 @@ _DOUYIN_MESSAGE_MIGRATION_COLUMNS = {
     "conversion_note": "TEXT",
     "updated_at": "DATETIME",
     "douyin_uid": "TEXT",
-    "avatar_sig": "TEXT",
 }
 
 
@@ -276,7 +270,6 @@ def _init_remote_db() -> None:
         Column("username", String(255), nullable=False),
         Column("normalized_username", String(255)),
         Column("douyin_uid", String(128)),
-        Column("avatar_sig", String(128)),
         Column("avatar_x", Integer), Column("avatar_y", Integer),
         Column("comment_text", Text),
         Column("source", String(64), server_default=text("'comments'")),
@@ -300,7 +293,6 @@ def _init_remote_db() -> None:
         Column("username", String(255), nullable=False),
         Column("normalized_username", String(255)),
         Column("douyin_uid", String(128)),
-        Column("avatar_sig", String(128)),
         Column("panel_username", String(255)),
         Column("message", Text),
         Column("status", String(32), server_default=text("'sent'")),
@@ -322,7 +314,6 @@ def _init_remote_db() -> None:
         Index("idx_dm_replied", "replied"),
         Index("idx_dm_account", "account"),
         Index("idx_dm_uid", "account", "douyin_uid"),
-        Index("idx_dm_avatar_sig", "account", "avatar_sig"),
         Index("idx_dc_uid", "account", "douyin_uid"),
     )
     md.create_all(engine)
@@ -344,7 +335,6 @@ def _init_remote_db() -> None:
                     logger.info("中心库迁移: %s 增加 %s 列", table, col)
         for stmt in (
             "CREATE INDEX IF NOT EXISTS idx_dm_uid ON douyin_messages(account, douyin_uid)",
-            "CREATE INDEX IF NOT EXISTS idx_dm_avatar_sig ON douyin_messages(account, avatar_sig)",
             "CREATE INDEX IF NOT EXISTS idx_dc_uid ON douyin_click_events(account, douyin_uid)",
         ):
             try:
@@ -496,11 +486,6 @@ def normalize_douyin_uid(uid: str) -> str:
     return "".join(ch for ch in raw.upper() if ch.isalnum())
 
 
-def normalize_avatar_sig(sig: Optional[str]) -> str:
-    """头像缩略图签名归一化（去空白，限制长度）"""
-    return "".join(str(sig or "").split())[:128]
-
-
 def record_douyin_click(
     username: str,
     avatar_x: int,
@@ -513,24 +498,22 @@ def record_douyin_click(
     intent_keyword: str = "",
     template_name: str = "",
     douyin_uid: str = "",
-    avatar_sig: Optional[str] = None,
 ) -> int:
     """记录一次评论区头像点击事件，返回事件 id（dry_run 不要调用）"""
     click_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     return execute(
         """
         INSERT INTO douyin_click_events
-            (account, username, normalized_username, douyin_uid, avatar_sig,
+            (account, username, normalized_username, douyin_uid,
              avatar_x, avatar_y, comment_text,
              source, status, click_time, video_index, intent_keyword, template_name)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'clicked', ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'clicked', ?, ?, ?, ?)
         """,
         (
             account or "",
             username,
             normalize_douyin_username(username),
             normalize_douyin_uid(douyin_uid),
-            normalize_avatar_sig(avatar_sig),
             int(avatar_x),
             int(avatar_y),
             comment_text or "",
@@ -606,17 +589,16 @@ def record_douyin_message(
     intent_keyword: str = "",
     template_name: str = "",
     douyin_uid: str = "",
-    avatar_sig: Optional[str] = None,
 ) -> int:
-    """记录一条抖音私信，保留旧调用签名并支持 uid/头像身份与事件关联"""
+    """记录一条抖音私信，保留旧调用签名并支持抖音号身份与事件关联"""
     send_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     return execute(
         """
         INSERT INTO douyin_messages
             (click_event_id, account, username, normalized_username, douyin_uid,
-             avatar_sig, panel_username, message, status, skip_reason, source, send_time,
+             panel_username, message, status, skip_reason, source, send_time,
              video_index, intent_keyword, template_name, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             click_event_id,
@@ -624,7 +606,6 @@ def record_douyin_message(
             username,
             normalized_username or normalize_douyin_username(username),
             normalize_douyin_uid(douyin_uid),
-            normalize_avatar_sig(avatar_sig),
             panel_username or "",
             message or "",
             status,
@@ -743,38 +724,16 @@ def is_douyin_uid_messaged_recently(
     return bool(query_one(sql + " LIMIT 1", tuple(params)))
 
 
-def is_douyin_avatar_messaged_recently(
-    avatar_sig: Optional[str], days: int = 30, account: Optional[str] = None,
-) -> bool:
-    """按头像签名判断 N 天内是否已私信过（抖音号不可读时的兜底）。"""
-    sig = normalize_avatar_sig(avatar_sig)
-    if not sig:
-        return False
-    sql = """
-        SELECT 1 AS ok FROM douyin_messages
-        WHERE status = 'sent'
-          AND avatar_sig = ?
-          AND send_time >= datetime('now', 'localtime', ?)
-    """
-    params: list = [sig, f"-{days} days"]
-    if account:
-        sql += " AND account = ?"
-        params.append(account)
-    return bool(query_one(sql + " LIMIT 1", tuple(params)))
-
-
 def is_douyin_user_messaged_recently(
     username: str, days: int = 30, account: Optional[str] = None,
-    *, uid: str = "", avatar_sig: Optional[str] = None,
+    *, uid: str = "",
 ) -> bool:
     """检查用户 N 天内是否已私信过（按账号隔离）。
 
-    优先级：抖音号精确匹配 → 头像签名 → 昵称归一化/模糊匹配。
+    优先按抖音号精确匹配；uid 为空或历史记录无 uid 时回退昵称归一化/模糊匹配。
     纯表情/符号昵称退化为符号身份键，不再因归一化为空而短路。
     """
     if uid and is_douyin_uid_messaged_recently(uid, days, account):
-        return True
-    if avatar_sig and is_douyin_avatar_messaged_recently(avatar_sig, days, account):
         return True
     if not normalize_douyin_username(username):
         return False

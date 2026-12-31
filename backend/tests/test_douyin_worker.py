@@ -3488,17 +3488,14 @@ def test_uid_and_symbol_identity_dedup(monkeypatch, tmp_path: Path):
 
     db.record_douyin_message(
         "旧昵称", "你好", status="sent", account="acc1", douyin_uid="60658294",
-        avatar_sig="sig-old",
     )
     assert db.is_douyin_user_messaged_recently(
         "完全不同的新昵称", 30, "acc1", uid="60658294",
     )
     assert not db.is_douyin_user_messaged_recently(
-        "完全不同的新昵称", 30, "acc1", uid="99999999", avatar_sig="sig-other",
+        "完全不同的新昵称", 30, "acc1", uid="99999999",
     )
-    assert db.is_douyin_user_messaged_recently(
-        "新昵称", 30, "acc1", avatar_sig="sig-old",
-    )
+    assert db.is_douyin_user_messaged_recently("旧昵称", 30, "acc1")
 
     db.record_douyin_message("👈👉", "你好", status="sent", account="acc1")
     assert db.normalize_douyin_username("👈👉") == "👈👉"
@@ -3536,6 +3533,18 @@ def test_profile_uid_rejects_misread_counts(monkeypatch):
     vlm.recognize_douyin_profile_info.return_value = {**sample, "douyin_id": "53"}
     assert w._read_profile_uid("/tmp/dy.png") == ""
     assert w._pending_uid == ""
+
+
+def test_uid_cache_not_shared_between_users(monkeypatch):
+    """切换目标用户后不复用上一位的抖音号，避免串号导致后续用户全被误判重复"""
+    w, vlm, _browser, _ = make_worker()
+    w._pending_user = "用户A"
+    vlm.recognize_douyin_profile_info.return_value = {"douyin_id": "60658294"}
+    assert w._read_profile_uid("/tmp/dy.png") == "60658294"
+
+    w._pending_user = "用户B"
+    vlm.recognize_douyin_profile_info.return_value = {"douyin_id": "88887777"}
+    assert w._read_profile_uid("/tmp/dy.png") == "88887777"
 
 
 def test_hough_avatar_fallback_when_components_merge_with_text():
