@@ -1860,11 +1860,10 @@ class DouyinWorker:
         for c in merged:
             x0, y0, x1, y1 = c[1:5]
             sub = arr[y0:y1 + 1, x0:x1 + 1].astype(np.int16)
+            # 图标白轮廓与内部暗孔洞的分界取本图标亮度的分位中点
             slum = sub.mean(axis=2)
-            ssat = sub.max(axis=2) - sub.min(axis=2)
-            hole_thr = float(DouyinWorker._noise_baseline(slum.ravel()))
-            sat_hi = float(DouyinWorker._noise_baseline(ssat.ravel()))
-            mask = (slum >= hole_thr) & (ssat <= sat_hi)
+            hole_thr = float((np.quantile(slum, 0.25) + np.quantile(slum, 0.75)) / 2)
+            mask = slum >= hole_thr
             labels, num = ndimage.label(~mask)
             border = set(np.unique(np.r_[
                 labels[0, :], labels[-1, :], labels[:, 0], labels[:, -1],
@@ -2045,7 +2044,13 @@ class DouyinWorker:
             b for b in blobs
             if b[6] > sat_base and abs(b[5] - circle) < abs(b[5] - 1.0)
         ]
-        pool = credible or [b for b in blobs if abs(b[5] - circle) < abs(b[5] - 1.0)] or blobs
+        # 相对可信块最大尺寸设下限，避免大量彩色小文字笔画靠数量胜出；
+        # 巨大灰白面板伪块饱和度低，不会进入 credible，因此不会抬高下限
+        if credible:
+            size_floor = max(b[2] for b in credible) * 0.5
+            pool = [b for b in credible if b[2] >= size_floor] or credible
+        else:
+            pool = [b for b in blobs if abs(b[5] - circle) < abs(b[5] - 1.0)] or blobs
         scored = []
         for b in pool:
             bx, side = b[0], b[2]
@@ -2230,6 +2235,9 @@ class DouyinWorker:
         if scale is None:
             return DouyinWorker._detect_comment_avatars_hough_arr(arr)
         d, cluster = scale
+        # 主尺度须与评论面板宽度成合理比例，排除视频字幕/文字笔画被误当头像
+        if d < w * 0.04:
+            return []
         # 尺寸带相对稳健主尺度推导：排除文字笔画与远大于头像的面板伪块
         cands = [b for b in raw if d * 0.5 <= b[2] <= d * 2.0]
         if not cands:
