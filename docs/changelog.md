@@ -5,6 +5,9 @@
 
 ## v3.3.27 (2026-12-28)
 
+- **[视频] 移除自动关闭「连播」**：按用户要求由人工处理连播开关，删除 `_detect_autoplay_toggle_arr`、`_disable_autoplay_if_on` 及打开评论区/识别评论前的两处调用，不再点底部红色区域，避免不同屏幕下误点。
+  涉及：`douyin_worker.py` `tests/test_douyin_worker.py`
+
 - **[适配] 消息搜索条页面门控，排除视频顶部假灰条**：`_detect_dm_inbox_bar_arr` 增加页面门控（底部有私信输入条时不找顶部搜索条）+ 面板结构证据（贴右缘或左端贴近全高持续亮度边界），`_comments_tab_red_bounds` 改按细长度选红线避免把「关注」按钮当评论 tab；假条帧 dy_recover/dy_wait/dy_verify_recheck 均返回 None，真条帧 dy_inbox_wait/dy_inbox_settled 保持命中。
   涉及：`douyin_worker.py`(_detect_dm_inbox_bar_arr/_has_bottom_dm_input_arr/_sustained_panel_edge/_comments_tab_red_bounds/_right_panel_left_x) `tests/test_douyin_worker.py`（新增 1 例）
 

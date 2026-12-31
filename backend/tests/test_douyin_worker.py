@@ -1980,50 +1980,6 @@ def test_expand_uses_pixel_link_not_vlm_avatar(monkeypatch):
     td.cleanup()
 
 
-def test_detect_autoplay_toggle_arr():
-    """底部「连播」红色开启态可检测；灰色关闭态返回 None"""
-    import numpy as np
-
-    arr = np.full((1898, 3024, 3), 24, dtype=np.uint8)
-    pos = DouyinWorker._detect_autoplay_toggle_arr(None, arr)
-    assert pos is None
-    arr[1840:1868, 2512:2560] = (240, 60, 100)
-    pos = DouyinWorker._detect_autoplay_toggle_arr(None, arr)
-    assert pos is not None and 2500 <= pos[0] <= 2570 and 1840 <= pos[1] <= 1870
-    # 关掉后变灰
-    arr[1840:1868, 2512:2560] = (110, 110, 110)
-    assert DouyinWorker._detect_autoplay_toggle_arr(None, arr) is None
-
-
-def test_return_to_comments_disables_autoplay_and_repauses(monkeypatch):
-    """回评论区后如连播开着/视频恢复播放，识别评论前先关连播并暂停"""
-    import numpy as np
-    from PIL import Image
-
-    td = tempfile.TemporaryDirectory()
-    arr = np.full((1898, 3024, 3), 24, dtype=np.uint8)
-    arr[1838:1870, 40:50] = 255      # 两条竖杠=播放中
-    arr[1838:1870, 55:65] = 255
-    arr[1840:1868, 2512:2560] = (240, 60, 100)  # 连播红色=开
-    shot = str(Path(td.name) / "dy_comments.png")
-    Image.fromarray(arr).save(shot)
-
-    w, vlm, browser, _ = make_worker()
-    clicks = []
-    w._click = lambda x, y, desc: clicks.append(desc)
-    w._detect_comment_avatars = lambda path: []
-    w._verify_state = lambda *a, **k: True
-    vlm.recognize_douyin_comments.return_value = {
-        "comments": [{"username": "target", "avatar_center": [880, 300]}]
-    }
-
-    w._action_pick_commenter(shot)
-    assert "关闭连播" in clicks, clicks
-    assert "暂停视频播放" not in clicks, clicks
-    assert clicks.index("关闭连播") < clicks.index("点击头像-target"), clicks
-    td.cleanup()
-
-
 def test_expand_reply_after_returning_from_profile(monkeypatch):
     """点完头像返回评论区后，下一轮先展开一条折叠回复，再挑下一个头像"""
     import numpy as np
@@ -2736,7 +2692,6 @@ def test_action_pick_commenter_uses_numbered_pixel_centers(monkeypatch, tmp_path
 
     w, vlm, browser, _ = make_worker(dry_run=True)
     monkeypatch.setattr(w, "_wait_for_comments_loaded", lambda s: s)
-    monkeypatch.setattr(w, "_disable_autoplay_if_on", lambda s: None)
     monkeypatch.setattr(w, "_crop", lambda s, ratio: (str(crop_path), 2116, 0))
     monkeypatch.setattr(w, "_detect_comment_avatars", lambda path: avatars)
     monkeypatch.setattr(w, "_verify_state", lambda *a, **k: True)
@@ -2875,7 +2830,6 @@ def test_action_pick_commenter_skips_self_reply_chain(monkeypatch, tmp_path: Pat
 
     w, vlm, browser, _ = make_worker(dry_run=True)
     monkeypatch.setattr(w, "_wait_for_comments_loaded", lambda s: s)
-    monkeypatch.setattr(w, "_disable_autoplay_if_on", lambda s: None)
     monkeypatch.setattr(w, "_crop", lambda s, ratio: (str(crop_path), 2116, 0))
     monkeypatch.setattr(w, "_detect_comment_avatars", lambda path: avatars)
     monkeypatch.setattr(w, "_verify_state", lambda *a, **k: True)

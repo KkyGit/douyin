@@ -1921,45 +1921,8 @@ class DouyinWorker:
             logger.warning("右侧评论图标像素检测失败: %s", e)
             return None
 
-    def _detect_autoplay_toggle_arr(self, arr: np.ndarray) -> Optional[tuple[int, int]]:
-        """检测底部控制栏「连播」红色开启开关，返回中心坐标；灰色(已关)或未找到返回 None。"""
-        h, w = arr.shape[:2]
-        sub = arr[int(h * 0.95):h, int(w * 0.4):]
-        r = sub[:, :, 0].astype(np.int16)
-        g = sub[:, :, 1].astype(np.int16)
-        b = sub[:, :, 2].astype(np.int16)
-        red = (r > 150) & ((r - g) > 50) & ((r - b) > 30)
-        ys, xs = np.nonzero(red)
-        if not (400 <= len(xs) <= 2000):
-            return None
-        bw, bh = int(xs.max() - xs.min() + 1), int(ys.max() - ys.min() + 1)
-        if not (25 <= bw <= 100 and 12 <= bh <= 50):
-            return None
-        cx = int(w * 0.4) + (int(xs.min()) + int(xs.max())) // 2
-        cy = int(h * 0.95) + (int(ys.min()) + int(ys.max())) // 2
-        return cx, cy
-
-    def _disable_autoplay_if_on(self, shot: str) -> None:
-        """「连播」开启时点掉它，避免视频播完自动轮播到下一条。"""
-        if self.dry_run:
-            return
-        try:
-            with Image.open(shot) as img:
-                arr = np.asarray(img.convert("RGB"))
-            pos = self._detect_autoplay_toggle_arr(arr)
-        except Exception as e:
-            logger.warning("连播开关像素检测失败: %s", e)
-            return
-        if pos is None:
-            return
-        self._set_step("关闭视频「连播」，防止自动轮播...")
-        x, y = self.browser.douyin_screenshot_to_screen(*pos)
-        self._click(x, y, "关闭连播")
-        self._wait("after_click")
-
     def _action_open_comments(self, shot: str) -> None:
-        """feed：关连播后点击视频右侧评论图标打开评论面板（兼容推荐页与搜索详情页）"""
-        self._disable_autoplay_if_on(shot)
+        """feed：点击视频右侧评论图标打开评论面板（兼容推荐页与搜索详情页）"""
         self._set_step("视频界面：打开评论区...")
         detected = self._detect_feed_comment_icon(shot)
         if detected:
@@ -2477,8 +2440,6 @@ class DouyinWorker:
         # 刚打开评论区时可能仍是「加载中」：等头像渲染出来再识别，
         # 否则会误判为本屏无用户而滚动，直接跳过最前面的几条评论。
         shot = self._wait_for_comments_loaded(shot)
-        # 从主页返回评论区后仍关闭可能重新亮起的「连播」，不再暂停视频
-        self._disable_autoplay_if_on(shot)
         crop_path, ox, oy = self._crop_right_panel(shot, "comment_panel")
 
         # 先做像素检测（约 30ms），用于配对与识别缓存 key
