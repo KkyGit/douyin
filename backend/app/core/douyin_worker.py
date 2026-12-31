@@ -4689,6 +4689,81 @@ class DouyinWorker:
             return False
         return True
 
+    def _relaxed_expand_rows_arr(
+        self, arr: np.ndarray, avatars: list[tuple[int, int]], d: float,
+    ) -> list[tuple[int, int]]:
+        """放宽条件找「细横线 + 右侧灰字」候选行，供 VLM 按「展开」语义选编号。
+
+        搜索带与尺寸全部相对头像直径 d 与检出头像列推导，不写死面板比例；
+        同一行只保留一个文本中心，AI 回答区没有这种横线结构。
+        """
+        h, w = arr.shape[:2]
+        gray = arr.mean(axis=2)
+        med = float(np.median(gray))
+        mad = max(float(np.median(np.abs(gray - med))), 1.0)
+        mask = gray > med + mad * 3.0
+        ax = max((a for a, _y in avatars), default=int(w * 0.12))
+        x0, x1 = max(0, int(ax + d * 0.3)), min(w, int(ax + d * 7.0))
+        ys = [y for _x, y in avatars]
+        y0 = max(0, int(min(ys) - d)) if ys else int(h * 0.08)
+        y1 = min(h, int(max(h * 0.92, max(ys) + d))) if ys else int(h * 0.92)
+        if x1 <= x0 or y1 <= y0:
+            return []
+        thin = max(1, int(d * 0.08))
+        cands: list[tuple[int, int]] = []
+        for ly in range(y0, y1):
+            xs = np.nonzero(mask[ly, x0:x1])[0]
+            if not xs.size:
+                continue
+
+            def check_seg(sa: int, sb: int) -> None:
+                if not (d * 0.25 <= sb - sa + 1 <= d * 2.0):
+                    return
+                if (mask[max(0, ly - thin), x0 + sa:x0 + sb + 1].all()
+                        and mask[min(h - 1, ly + thin), x0 + sa:x0 + sb + 1].all()):
+                    return  # 多行同宽是文字/头像，不是细横线
+                rx0, rx1 = x0 + sb + max(1, int(d * 0.08)), min(w, x0 + sb + int(d * 3.0))
+                ry0, ry1 = max(0, ly - int(d * 0.25)), min(h, ly + int(d * 0.25) + 1)
+                reg = mask[ry0:ry1, rx0:rx1]
+                ys2, xs2 = np.nonzero(reg)
+                if len(ys2) >= d * d * 0.02:
+                    cands.append((
+                        rx0 + (int(xs2.min()) + int(xs2.max())) // 2,
+                        ly,  # y 取细横线所在行，比文字包围盒中心更稳定
+                    ))
+
+            a = b = int(xs[0])
+            for v in xs[1:]:
+                v = int(v)
+                if v - b > 2:
+                    check_seg(a, b)
+                    a = v
+                b = v
+            check_seg(a, b)
+        cands.sort(key=lambda p: p[1])
+        dedup: list[tuple[int, int]] = []
+        for p in cands:
+            if not dedup or p[1] - dedup[-1][1] >= d * 0.25:
+                dedup.append(p)
+        return dedup[:6]
+
+    def _vlm_numbered_expand_center(
+        self, crop_path: str, arr: np.ndarray,
+        rows: list[tuple[int, int]],
+    ) -> Optional[tuple[int, int]]:
+        """画编号让 VLM 认「展开」二字，返回对应候选行的像素中心（裁剪坐标）。"""
+        if not rows or getattr(self.vlm, "mode", "") == "disabled":
+            return None
+        labeled_path = str(Path(crop_path).with_name("dy_expand_labels.png"))
+        self._annotate_comment_avatars(crop_path, rows, labeled_path)
+        try:
+            result = self.vlm.recognize_numbered_expand_link(labeled_path, len(rows))
+            idx = int(result.get("index", 0)) if isinstance(result, dict) else 0
+        except Exception as e:
+            logger.warning("VLM 编号展开链接识别失败: %s", e)
+            return None
+        return rows[idx - 1] if 1 <= idx <= len(rows) else None
+
     def _try_expand_replies(
         self, shot: str, avatars_key: list[int],
         crop_path: str, ox: int, oy: int,
@@ -4731,31 +4806,31 @@ class DouyinWorker:
         if cx is None:
             if not allow_vlm_fallback:
                 return False
-            loc = self.vlm.find_douyin_element(
-                shot, _EXPAND_REPLY_DESC,
-                crop_ratio=self._shot_panel_ratio(shot, "comment_panel"),
-            )
-            if not loc.get("found") or not loc.get("center"):
-                return False
-            try:
-                cx, cy = int(loc["center"][0]), int(loc["center"][1])
-            except (TypeError, ValueError, IndexError):
-                return False
-            # VLM 兜底只在真实评论列表区域采信：
-            # 左侧 20% 是头像/操作栏，右侧超过 50% 或顶部 20% 多为 AI 回答区，
-            # 误点会打开 AI 面板而不是展开回复。
+            # 不让 VLM 报坐标：放宽像素条件找出候选行，VLM 只认「展开」编号，
+            # 落点取对应候选行的像素中心，彻底移除写死的面板比例框。
             try:
                 with Image.open(crop_path) as img:
-                    crop_w, crop_h = img.size
-                rx, ry = cx - ox, cy - oy
-                if not (crop_w * 0.20 <= rx <= crop_w * 0.55
-                        and crop_h * 0.20 <= ry <= crop_h * 0.95):
-                    logger.warning(
-                        "展开链接 VLM 坐标 (%d,%d) 落在评论列表区域外，放弃点击", cx, cy
-                    )
-                    return False
-            except Exception:
-                pass
+                    arr = np.asarray(img.convert("RGB"))
+                if not avatars:
+                    avatars = self._detect_comment_avatars_arr(arr)
+                raw_avatars = DouyinWorker._near_square_blobs_arr(
+                    arr, 0, int(arr.shape[1] * 0.42),
+                    int(arr.shape[0] * 0.08), int(arr.shape[0] * 0.97),
+                )
+                scale = DouyinWorker._avatar_scale_cluster(raw_avatars)
+                d = scale[0] if scale else (
+                    float(np.median([b[2] for b in raw_avatars])) if raw_avatars else 0.0
+                )
+                if d > 0:
+                    rows = self._relaxed_expand_rows_arr(arr, avatars, d)
+                    picked = self._vlm_numbered_expand_center(crop_path, arr, rows)
+                    if picked is not None:
+                        cx, cy = picked[0] + ox, picked[1] + oy
+                        logger.info("编号 VLM 认出「展开」链接: (%d,%d)", cx, cy)
+            except Exception as e:
+                logger.warning("展开链接编号兜底失败: %s", e)
+            if cx is None:
+                return False
         if not self._inside_comments_panel(shot, cx, cy, avatars, ox):
             logger.warning("展开链接候选 (%d,%d) 落在评论面板/头像列外，放弃点击", cx, cy)
             return False

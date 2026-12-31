@@ -5,6 +5,9 @@
 
 ## v3.3.27 (2026-12-28)
 
+- **[评论] 展开链接兜底改「放宽像素候选 + VLM 认展开编号」，移除固定比例框**：删除 `0.20w~0.55w / 0.20h~0.95h` 与 VLM 裸坐标；像素放宽条件找出「细横线+右侧灰字」候选行，画编号后请 VLM 认「展开N条回复/展开更多」的编号（`recognize_numbered_expand_link`），落点取对应候选的像素行中心，再过 `_inside_comments_panel` 动态护栏。
+  涉及：`douyin_worker.py`(_relaxed_expand_rows_arr/_vlm_numbered_expand_center/_try_expand_replies) `vlm.py` `tests/test_douyin_worker.py`
+
 - **[视频] 评论图标改按形状/语义识别，删除竖排序号兜底**：`_comment_bubble_score` 按「封闭亮轮廓 + 内部水平等距 2~4 个暗孔（三个点）」给每个图标打分，亮暗分界取本图标分位中点；判不出时才画红圈编号请 VLM 认哪个是评论气泡（`recognize_numbered_feed_icon`），落点仍取对应像素中心不让 VLM 报坐标；彻底删除 `merged[2]/merged[3]` 顺序依赖。
   涉及：`douyin_worker.py`(_comment_bubble_score/_vlm_numbered_feed_icon_center/_detect_feed_comment_icon_arr) `vlm.py` `tests/test_douyin_worker.py`
 

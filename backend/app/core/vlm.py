@@ -94,6 +94,18 @@ _PROMPT_NUMBERED_FEED_ICON = """分析这张抖音视频右侧竖排操作栏截
 - 不要输出任何坐标；只返回JSON，不要其他文字。
 - 识别不到时返回 {"index": 0}。"""
 
+# 展开回复编号链接：像素给出候选行，VLM 只认「展开」语义编号，不报坐标
+_PROMPT_NUMBERED_EXPAND_LINK = """分析这张抖音评论区截图：每个候选链接行旁边都有一个红底白字的数字编号（1、2、3...）。
+哪个编号对应的文字是「展开N条回复」或「展开更多」（带向下小箭头的折叠回复链接）？
+只返回JSON：
+{
+  "index": 2
+}
+要求：
+- index 必须是图中实际看到的红色数字编号（整数），不要猜测未出现的编号
+- 不要输出任何坐标；只返回JSON，不要其他文字。
+- 没有符合的返回 {"index": 0}。"""
+
 # 评论意向语义匹配：字面未命中时，由 VLM 判断是否与配置关键词语义相近
 _PROMPT_DOUYIN_INTENT_MATCH = """分析这条抖音评论与给定关键词的语义关系，只返回JSON：
 {
@@ -267,6 +279,24 @@ class VLMEngine:
                 kept.append(item)
             result["comments"] = kept
         return result
+
+    def recognize_numbered_expand_link(
+        self, screenshot_path: str | Path, count: int,
+    ) -> dict:
+        """从带红圈编号的候选行中认出「展开N条回复/展开更多」的编号（坐标由像素给出）"""
+        if self.mode == "disabled":
+            return {"error": "VLM disabled"}
+        result = self._call_with_retry(
+            screenshot_path, _PROMPT_NUMBERED_EXPAND_LINK,
+            max_width=COMMENTS_MAX_WIDTH,
+        )
+        if not isinstance(result, dict) or "error" in result:
+            return result if isinstance(result, dict) else {"error": "VLM 返回异常"}
+        try:
+            idx = int(result.get("index"))
+        except (TypeError, ValueError):
+            return {"index": 0}
+        return {"index": idx if 1 <= idx <= count else 0}
 
     def recognize_numbered_feed_icon(
         self, screenshot_path: str | Path, count: int,

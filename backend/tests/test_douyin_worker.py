@@ -616,6 +616,19 @@ def test_comments_recognition_cache(monkeypatch):
     assert vlm.recognize_douyin_comments.call_count == calls_before + 2, "缓存清除后应重新识别"
 
 
+def _make_expand_vlm_crop(path: Path) -> None:
+    """构造一个头像 + 细横线+灰字候选行，供编号 VLM 兜底单测使用"""
+    import numpy as np
+    from PIL import Image, ImageDraw
+
+    img = Image.new("RGB", (908, 1674), (28, 30, 40))
+    d = ImageDraw.Draw(img)
+    d.ellipse((60, 140, 154, 234), fill=(130, 140, 160))
+    d.line((196, 480, 250, 480), fill=(110, 110, 110), width=2)
+    d.rectangle((260, 468, 360, 494), fill=(140, 140, 140))
+    img.save(path)
+
+
 def test_expand_collapsed_replies_before_scroll(monkeypatch):
     """本屏候选处理完后先点「展开N条回复」，下一轮识别露出的回复用户并点头像"""
     w, vlm, browser, _ = make_worker()
@@ -628,9 +641,10 @@ def test_expand_collapsed_replies_before_scroll(monkeypatch):
         ]},
     ]
     w._processed_users.add("main")
-    vlm.find_douyin_element.side_effect = lambda shot, desc, crop_ratio=None: (
-        {"found": True, "center": [310, 480]} if "展开" in desc else {"found": False}
-    )
+    vlm.recognize_numbered_expand_link.return_value = {"index": 1}
+    crop_file = Path(tempfile.gettempdir()) / "dy_expand_vlm_crop.png"
+    _make_expand_vlm_crop(crop_file)
+    w._crop_right_panel = lambda shot, key: (str(crop_file), 0, 0)
     clicks, scrolls = [], []
     w._click = lambda x, y, desc: clicks.append((x, y, desc))
     w._scroll_comments = lambda: scrolls.append(1)
@@ -656,9 +670,10 @@ def test_expand_link_no_change_falls_back_to_scroll(monkeypatch):
         "comments": [{"username": "main", "avatar_center": [880, 150]}]
     }
     w._processed_users.add("main")
-    vlm.find_douyin_element.side_effect = lambda shot, desc, crop_ratio=None: (
-        {"found": True, "center": [310, 480]} if "展开" in desc else {"found": False}
-    )
+    vlm.recognize_numbered_expand_link.return_value = {"index": 1}
+    crop_file = Path(tempfile.gettempdir()) / "dy_expand_vlm_crop.png"
+    _make_expand_vlm_crop(crop_file)
+    w._crop_right_panel = lambda shot, key: (str(crop_file), 0, 0)
     clicks, scrolls = [], []
     w._click = lambda x, y, desc: clicks.append(desc)
     w._scroll_comments = lambda: scrolls.append(1)
@@ -3260,6 +3275,8 @@ def test_vlm_numbered_feed_icon_parses(monkeypatch):
     assert engine.recognize_numbered_feed_icon("/tmp/crop.png", 5) == {"index": 3}
     monkeypatch.setattr(engine, "_call_with_retry", lambda *a, **k: {"index": 9})
     assert engine.recognize_numbered_feed_icon("/tmp/crop.png", 5) == {"index": 0}
+    monkeypatch.setattr(engine, "_call_with_retry", lambda *a, **k: {"index": 2})
+    assert engine.recognize_numbered_expand_link("/tmp/crop.png", 4) == {"index": 2}
 
 
 def test_action_send_dm_reopens_profile_to_reach_direct_chat(monkeypatch):
