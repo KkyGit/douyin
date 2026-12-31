@@ -3470,6 +3470,27 @@ def test_emoji_and_text_circles_do_not_become_avatars():
     assert [y for _x, y in got] == [430, 738, 997, 1256], got
 
 
+def test_comment_tab_red_anchor_excludes_author_avatar():
+    """评论 tab 红线锚定面板左界，不把视频作者头像当评论头像"""
+    import numpy as np
+    from PIL import Image, ImageDraw
+
+    img = Image.new("RGB", (3024, 1674), (28, 30, 40))
+    d = ImageDraw.Draw(img)
+    d.rectangle((2161, 227, 2223, 232), fill=(235, 50, 60))  # 评论 tab 红线
+    d.ellipse((1996, 471, 2090, 565), fill=(120, 140, 160))  # 左侧作者头像
+    for cy in (440, 761, 1289):
+        d.ellipse((2161, cy - 47, 2255, cy + 47), fill=(140, 110, 90))  # 真评论头像
+    arr = np.asarray(img)
+
+    w, *_ = make_worker()
+    assert w._right_panel_left_x(arr) is not None
+    assert w._right_panel_left_x(arr) >= 2100
+    got = w._detect_comment_avatars_arr(w._panel_arr(arr, "comment_panel"))
+    assert len(got) == 3, got
+    assert all(x + w._right_panel_left_x(arr) > 2100 for x, _y in got)
+
+
 def test_giant_input_bar_blob_does_not_poison_avatar_scale():
     """底部粘连的巨大灰白块不能抬高尺寸下限、把真实彩色头像全部滤掉"""
     import numpy as np

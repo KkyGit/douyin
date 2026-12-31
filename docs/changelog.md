@@ -5,6 +5,9 @@
 
 ## v3.3.27 (2026-12-28)
 
+- **[评论] 评论 tab 红线锚定面板左界，修复误点作者头像进作品页**：视频右边缘亮度跃降比评论面板边界更强，导致裁剪从 1633 开始把左侧「AI/作者头像/爱心」操作列纳入，作者头像被当评论头像点开作品页。现 `_comments_tab_red_bounds` 动态检出顶部评论红线并以红线宽度推导面板左界（dy_2 得 2139），Hough 兜底仅允许落在大圆层已确认的头像列上；同时修复同行多个大圆时 `rows` 元组赋值 TypeError。
+  涉及：`douyin_worker.py`(_comments_tab_red_bounds/_right_panel_left_x/_detect_comment_avatars_arr) `tests/test_douyin_worker.py`（新增 1 例）
+
 - **[评论] 按「每行左侧大圆」识别头像，消除表情/笔画小圆爆量**：`_avatar_layer_by_size_gap` 不再按尺寸簇数量投票，改为对近圆块尺寸聚类后取最大断层之上的大圆层（文字笔画/表情小圆全在断层之下），单独剔除低饱和的巨大灰白伪块；同一行只保留最左侧大圆，允许主评论与缩进回复两列、单成员列保留。dy_23/dy_24 从 68/53 个假头像恢复为精确 4 个。
   涉及：`douyin_worker.py`(_avatar_layer_by_size_gap/_avatar_scale_cluster/_detect_comment_avatars_arr) `tests/test_douyin_worker.py`（新增 1 例）
 

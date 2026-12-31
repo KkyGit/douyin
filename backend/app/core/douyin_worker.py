@@ -2273,7 +2273,7 @@ class DouyinWorker:
         d = float(np.median([b[2] for b in layer]))
         # 同一行（y 相近）只保留最左侧大圆，排除行内右侧大表情/配图
         row_tol = max(1.0, d * 0.45)
-        rows: list[tuple[int, int, float]] = []
+        rows: list[list] = []
         for bx, by, side, *_rest in sorted(layer, key=lambda b: b[1]):
             for row in rows:
                 if abs(by - row[0]) <= row_tol:
@@ -2281,7 +2281,7 @@ class DouyinWorker:
                         row[1], row[2] = bx, side
                     break
             else:
-                rows.append((by, bx, side))
+                rows.append([by, bx, side])
         points = [(bx, by) for by, bx, _side in rows]
         # 按 x 聚类成竖列（主评论列 + 缩进回复列），允许单成员列
         col_tol = max(1.0, d * 0.35)
@@ -2300,6 +2300,12 @@ class DouyinWorker:
             hough = DouyinWorker._detect_comment_avatars_hough_arr(
                 arr, d, [b[2] for b in layer],
             )
+            # Hough 兜底只允许落在大圆层已确认的头像列上，排除行内表情/图标圆
+            layer_xs = [row[1] for row in rows]
+            hough = [
+                p for p in hough
+                if any(abs(p[0] - lx) <= col_tol for lx in layer_xs)
+            ]
             if len(hough) > len(centers):
                 return hough
         return centers
@@ -4202,14 +4208,57 @@ class DouyinWorker:
         mad = float(np.median(np.abs(values - med)))
         return med + mad * 3.0
 
-    def _right_panel_left_x(self, arr: np.ndarray) -> Optional[int]:
-        """动态定位右侧评论/私信面板左边界：灰条锚点与列亮度跃降交叉验证。
+    @staticmethod
+    def _comments_tab_red_bounds(
+        arr: np.ndarray,
+    ) -> Optional[tuple[int, int, int, int]]:
+        """检测顶部「评论」tab 选中红线，返回 (minx, miny, maxx, maxy)。
 
-        不设固定优先级与固定亮度阈值：先用本图右侧边缘采样面板背景，
-        检验灰条下方是否同属面板（排除视频顶部的同色横条）；再把通过检验的
-        灰条锚点与列亮度跃降按各自相对证据强度比较，取可信的一方。
+        红色显著性相对顶部区域自身分布推导，不写死 RGB；只取细长水平红条，
+        排除「关注」按钮等大块红色。
+        """
+        from scipy import ndimage
+
+        h, w = arr.shape[:2]
+        x0, x1 = int(w * 0.60), int(w * 0.96)
+        y0, y1 = int(h * 0.01), int(h * 0.22)
+        sub = arr[y0:y1, x0:x1].astype(np.int16)
+        red_diff = sub[:, :, 0] - np.maximum(sub[:, :, 1], sub[:, :, 2])
+        med = float(np.median(red_diff))
+        mad = max(float(np.median(np.abs(red_diff - med))), 1.0)
+        thr = med + max(mad * 3.0, (float(red_diff.max()) - med) * 0.30)
+        mask = red_diff >= thr
+        if not mask.any():
+            return None
+        labels, num = ndimage.label(mask, structure=np.ones((3, 3), dtype=int))
+        if num == 0:
+            return None
+        best: Optional[tuple[int, int, int, int, int]] = None  # (width, minx, miny, maxx, maxy)
+        for lb, sl in enumerate(ndimage.find_objects(labels), 1):
+            if sl is None:
+                continue
+            ys, xs = sl
+            bw, bh = xs.stop - xs.start, ys.stop - ys.start
+            if bw < bh * 3 or bw < (x1 - x0) * 0.03:
+                continue
+            box = (
+                x0 + xs.start, y0 + ys.start, x0 + xs.stop - 1, y0 + ys.stop - 1,
+            )
+            if best is None or bw > best[0]:
+                best = (bw, *box)
+        return best[1:] if best else None
+
+    def _right_panel_left_x(self, arr: np.ndarray) -> Optional[int]:
+        """动态定位右侧评论/私信面板左边界。
+
+        评论页优先用顶部「评论」tab 红线作锚点（视频右边缘的亮度跃降更强，
+        会把左列作者头像裁进来）；无红线时再用灰条锚点与列亮度跃降交叉验证。
         """
         h, w = arr.shape[:2]
+        red = self._comments_tab_red_bounds(arr)
+        if red is not None:
+            minx, _miny, maxx, _maxy = red
+            return max(0, int(minx - (maxx - minx) * 0.35))
         from scipy import ndimage
 
         win = max(4, int(w * 0.005))
