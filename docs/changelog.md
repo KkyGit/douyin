@@ -5,6 +5,9 @@
 
 ## v3.3.27 (2026-12-28)
 
+- **[评论] 按「每行左侧大圆」识别头像，消除表情/笔画小圆爆量**：`_avatar_layer_by_size_gap` 不再按尺寸簇数量投票，改为对近圆块尺寸聚类后取最大断层之上的大圆层（文字笔画/表情小圆全在断层之下），单独剔除低饱和的巨大灰白伪块；同一行只保留最左侧大圆，允许主评论与缩进回复两列、单成员列保留。dy_23/dy_24 从 68/53 个假头像恢复为精确 4 个。
+  涉及：`douyin_worker.py`(_avatar_layer_by_size_gap/_avatar_scale_cluster/_detect_comment_avatars_arr) `tests/test_douyin_worker.py`（新增 1 例）
+
 - **[去重] 收敛为纯抖音号判重，移除头像签名身份键**：全零/低方差头像签名落库曾导致后续用户被误判重复、点进主页立即退出；现移除 `avatar_sig` 的落库、索引与判重逻辑，判重只用 `douyin_uid`（uid 不可读时回退昵称），并给 `_pending_uid` 绑定当前 `_pending_user`、换用户与返回评论区时清理，杜绝跨用户串号。
   涉及：`database.py` `douyin_worker.py` `tests/test_douyin_worker.py`（新增 1 例）
 

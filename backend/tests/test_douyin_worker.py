@@ -3452,6 +3452,24 @@ def test_avatars_in_mixed_sizes_and_single_column_are_kept():
     assert abs(got[2][0] - 180) <= 6 and abs(got[2][1] - 1100) <= 6
 
 
+def test_emoji_and_text_circles_do_not_become_avatars():
+    """大量表情/笔画小圆不得压过每行左侧的大圆头像"""
+    import numpy as np
+    from PIL import Image, ImageDraw
+
+    crop = Image.new("RGB", (900, 1600), (26, 28, 38))
+    draw = ImageDraw.Draw(crop)
+    for cy in (430, 738, 997, 1256):
+        draw.ellipse((60, cy - 47, 154, cy + 47), fill=(120, 140, 160))
+    # 正文里 40 个 20px 彩色表情/笔画小圆
+    for row in range(10):
+        for col in range(4):
+            cx, cy = 220 + col * 60, 380 + row * 100
+            draw.ellipse((cx - 10, cy - 10, cx + 10, cy + 10), fill=(200, 120, 80))
+    got = DouyinWorker._detect_comment_avatars_arr(None, np.asarray(crop))
+    assert [y for _x, y in got] == [430, 738, 997, 1256], got
+
+
 def test_giant_input_bar_blob_does_not_poison_avatar_scale():
     """底部粘连的巨大灰白块不能抬高尺寸下限、把真实彩色头像全部滤掉"""
     import numpy as np

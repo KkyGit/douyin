@@ -2042,38 +2042,63 @@ class DouyinWorker:
         return blobs
 
     @staticmethod
+    @staticmethod
+    def _avatar_layer_by_size_gap(
+        blobs: list[tuple[int, int, float, int, int, float, float]],
+    ) -> list[tuple[int, int, float, int, int, float, float]]:
+        """按本图近圆块尺寸的最大断层切出「大圆层」（头像），排除文字/表情小圆。
+
+        不按数量投票：表情与汉字笔画里的圆再多也小于头像，最大尺寸断层之上
+        即是头像层；低饱和的巨大灰白块不进入可信层，避免把断层带偏。
+        """
+        if not blobs:
+            return []
+        circle = float(np.pi / 4)
+        # 圆度 + 近正方：排除圆角方块 AI 图标与宽扁输入条粘连块
+        round_blobs = [
+            b for b in blobs
+            if abs(b[5] - circle) < abs(b[5] - 1.0)
+            and 0.80 <= b[3] / max(1, b[4]) <= 1.20
+        ]
+        pool = round_blobs
+
+        def size_clusters(items: list[tuple[int, int, float, int, int, float, float]]):
+            sizes = sorted({round(b[2], 1) for b in items}, reverse=True)
+            clusters: list[list[float]] = []
+            for s in sizes:
+                for cl in clusters:
+                    if abs(s - cl[0]) <= cl[0] * 0.25:
+                        cl.append(s)
+                        break
+                else:
+                    clusters.append([s])
+            return [float(np.median(cl)) for cl in clusters]
+
+        reps = size_clusters(pool)
+        # 若最大尺寸只有一个低饱和灰块（如底部输入条粘连），先剔掉再找断层
+        max_sat = max((b[6] for b in pool), default=0.0)
+        if len(reps) >= 2 and max_sat > 0:
+            top = [b for b in pool if abs(b[2] - reps[0]) <= reps[0] * 0.25]
+            if len(top) == 1 and top[0][6] < max_sat * 0.25:
+                pool = [b for b in pool if b is not top[0]]
+                reps = size_clusters(pool)
+        gaps = [reps[i] - reps[i + 1] for i in range(len(reps) - 1)]
+        if not gaps:
+            return pool
+        cut = int(np.argmax(gaps))
+        threshold = (reps[cut] + reps[cut + 1]) / 2.0
+        max_keep = reps[0]
+        return [b for b in pool if threshold <= b[2] <= max_keep * 1.5]
+
+    @staticmethod
     def _avatar_scale_cluster(
         blobs: list[tuple[int, int, float, int, int, float, float]],
     ) -> Optional[tuple[float, list[float]]]:
-        """按「圆度 + 色彩显著性 + 同尺寸同列支持度」自标定主头像尺寸簇。
-
-        返回 (直径, 簇内边长列表)。不再用全图最大块做噪声下限：单个巨大的
-        输入条/面板伪块无法绑架标定；灰白文字笔画也不因数量多而胜出。
-        所有基线均取自本图分布，容差为相对尺寸的无量纲比例。
-        """
-        if not blobs:
+        """返回大圆层的 (直径, 边长列表)，兼容尺寸标定与 Hough 兜底调用。"""
+        layer = DouyinWorker._avatar_layer_by_size_gap(blobs)
+        if not layer:
             return None
-        circle = float(np.pi / 4)
-        sats = np.array([b[6] for b in blobs], dtype=np.float32)
-        sat_base = float(DouyinWorker._noise_baseline(sats))
-        credible = [
-            b for b in blobs
-            if b[6] > sat_base and abs(b[5] - circle) < abs(b[5] - 1.0)
-        ]
-        pool = credible or [b for b in blobs if abs(b[5] - circle) < abs(b[5] - 1.0)] or blobs
-        scored = []
-        for b in pool:
-            bx, side = b[0], b[2]
-            similar = [q for q in pool if abs(q[2] - side) <= side * 0.25]
-            col = [q for q in similar if abs(q[0] - bx) <= side * 0.35]
-            scored.append((len(col), len(similar), b))
-        best_col, _best_sim, anchor = max(scored, key=lambda t: (t[0], t[1]))
-        if best_col <= 1:
-            # 没有任何成列证据（如单屏只有一个头像）时退回同尺寸簇最大者
-            anchor = max(scored, key=lambda t: t[1])[2]
-        side0 = anchor[2]
-        cluster = [q[2] for q in pool if abs(q[2] - side0) <= side0 * 0.25]
-        return float(np.median(cluster)), cluster
+        return float(np.median([b[2] for b in layer])), [b[2] for b in layer]
 
     @staticmethod
     def _calibrate_avatar_diameter(
@@ -2227,13 +2252,11 @@ class DouyinWorker:
         return [(p[0], p[1]) for _x, col in strong[:2] for p in col]
 
     def _detect_comment_avatars_arr(self, arr: np.ndarray) -> list[tuple[int, int]]:
-        """在评论面板裁剪图左侧检测圆形头像，返回真实圆心（从上到下）。
+        """按「每行左侧大圆」检测评论头像，返回真实圆心（从上到下）。
 
-        每个候选独立按画面证据判定，不再要求「同列 ≥2 个」：
-        - 主头像尺度取同尺寸+同列支持度最高的稳健簇，不受单个巨大伪块影响，
-          候选尺寸范围相对该主尺度推导（兼容主评论大头像与回复小头像混排）；
-        - 几何圆度：实心度更接近圆(π/4)而非方块(1)，排除圆角方块 AI 图标；
-        - 画面证据：相对本图背景噪声的色差与内部纹理，或本图尺寸簇支持度。
+        先用本图尺寸最大断层切出大圆层（头像），文字笔画与表情小圆全部排除；
+        同一评论行只取最左侧大圆；按 x 聚类保留主评论列与缩进回复列，
+        单成员列也保留（不按列成员数否决）。
         """
         h, w = arr.shape[:2]
         x0, x1 = int(w * 0.02), int(w * 0.42)
@@ -2241,41 +2264,42 @@ class DouyinWorker:
         if y1 <= y0 or x1 <= x0:
             return []
         raw = DouyinWorker._near_square_blobs_arr(arr, x0, x1, y0, y1)
-        scale = DouyinWorker._avatar_scale_cluster(raw)
-        if scale is None:
-            return DouyinWorker._detect_comment_avatars_hough_arr(arr)
-        d, cluster = scale
-        # 尺寸带相对稳健主尺度推导：排除文字笔画与远大于头像的面板伪块
-        cands = [b for b in raw if d * 0.5 <= b[2] <= d * 2.0]
-        if not cands:
-            return DouyinWorker._detect_comment_avatars_hough_arr(arr, d, cluster)
-        gray = arr.mean(axis=2)
-        med = float(np.median(gray))
-        mad = max(float(np.median(np.abs(gray - med))), 1.0)
-        circle = float(np.pi / 4)
-        supports = np.array([
-            sum(1 for b in cands if abs(b[2] - c[2]) <= c[2] * 0.25) / len(cands)
-            for c in cands
-        ], dtype=np.float32)
-        sup_med = float(np.median(supports))
-        sup_base = float(supports.max() - np.median(np.abs(supports - sup_med)))
-        centers: list[tuple[int, int]] = []
-        for i, (bx, by, side, bw, bh, solidity, _sat) in enumerate(cands):
-            # 实心度接近圆而非方：圆头像≈π/4，圆角方块图标/输入框≈1
-            if abs(solidity - circle) >= abs(solidity - 1.0):
-                continue
-            sub = arr[max(0, by - bh // 2):min(h, by + bh // 2 + 1),
-                      max(0, bx - bw // 2):min(w, bx + bw // 2 + 1)]
-            contrast = abs(float(sub.mean()) - med)
-            texture = float(sub.std())
-            # 色差须高于本图背景噪声；纹理显著或属于本图显著尺寸簇即可确认
-            if contrast <= mad * 3.0:
-                continue
-            if texture > mad * 3.0 or supports[i] >= sup_base:
-                centers.append((bx, by))
+        layer = DouyinWorker._avatar_layer_by_size_gap(raw)
+        if not layer:
+            scale = DouyinWorker._avatar_scale_cluster(raw)
+            return DouyinWorker._detect_comment_avatars_hough_arr(
+                arr, scale[0] if scale else None, scale[1] if scale else None,
+            )
+        d = float(np.median([b[2] for b in layer]))
+        # 同一行（y 相近）只保留最左侧大圆，排除行内右侧大表情/配图
+        row_tol = max(1.0, d * 0.45)
+        rows: list[tuple[int, int, float]] = []
+        for bx, by, side, *_rest in sorted(layer, key=lambda b: b[1]):
+            for row in rows:
+                if abs(by - row[0]) <= row_tol:
+                    if bx < row[1]:
+                        row[1], row[2] = bx, side
+                    break
+            else:
+                rows.append((by, bx, side))
+        points = [(bx, by) for by, bx, _side in rows]
+        # 按 x 聚类成竖列（主评论列 + 缩进回复列），允许单成员列
+        col_tol = max(1.0, d * 0.35)
+        cols: list[list[tuple[int, int]]] = []
+        for bx, by in points:
+            for col in cols:
+                if abs(bx - sum(p[0] for p in col) / len(col)) <= col_tol:
+                    col.append((bx, by))
+                    break
+            else:
+                cols.append([(bx, by)])
+        cols.sort(key=lambda c: sum(p[0] for p in c) / len(c))
+        centers = [p for col in cols[:2] for p in col]
         centers.sort(key=lambda p: p[1])
         if len(centers) < 2:
-            hough = DouyinWorker._detect_comment_avatars_hough_arr(arr, d, cluster)
+            hough = DouyinWorker._detect_comment_avatars_hough_arr(
+                arr, d, [b[2] for b in layer],
+            )
             if len(hough) > len(centers):
                 return hough
         return centers
