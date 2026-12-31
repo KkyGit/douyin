@@ -3119,10 +3119,74 @@ class DouyinWorker:
             return None, None
 
     @staticmethod
+    def _sustained_panel_edge(arr: np.ndarray) -> Optional[int]:
+        """按全高逐行亮度跃降的中位数定位真实竖面板边界；无显著边界返回 None。"""
+        from scipy import ndimage
+
+        h, w = arr.shape[:2]
+        win = max(4, int(w * 0.005))
+        lo, hi = int(w * 0.40), int(w * 0.90)
+        if hi + 2 * win > w or hi <= lo + 2 * win:
+            return None
+        lum = arr[int(h * 0.08):int(h * 0.88)].astype(np.float32).mean(axis=2)
+        csum = np.pad(np.cumsum(lum, axis=1), ((0, 0), (1, 0)))
+        left_band = (csum[:, lo - win:hi - win] - csum[:, lo - 2 * win:hi - 2 * win]) / win
+        right_band = (csum[:, lo + 2 * win:hi + 2 * win] - csum[:, lo + win:hi + win]) / win
+        prof = ndimage.uniform_filter1d(
+            left_band - right_band, size=max(3, int(h * 0.02)), axis=0,
+        )
+        sustained = np.median(prof, axis=0)
+        idx = lo + int(np.argmax(sustained))
+        contrast = float(np.max(sustained) - np.min(sustained))
+        if (float(sustained[idx - lo]) > DouyinWorker._noise_baseline(sustained)
+                and float(sustained[idx - lo]) >= contrast * 0.25):
+            return idx + win // 2
+        return None
+
+    @staticmethod
+    def _has_bottom_dm_input_arr(arr: np.ndarray) -> bool:
+        """底部是否存在私信输入条（不依赖面板左边界，避免与搜索条检测递归）。"""
+        from scipy import ndimage
+
+        h, w = arr.shape[:2]
+        x0 = int(w * 0.60)
+        sub = arr[int(h * 0.85):, x0:].astype(np.int16)
+        lum = sub.mean(axis=2)
+        bg = float(np.quantile(lum.ravel(), 0.25))
+        low = lum[lum <= bg * 1.5]
+        mad = max(float(np.median(np.abs(low - np.median(low)))), 1.0)
+        sat = sub.max(axis=2) - sub.min(axis=2)
+        sat_med = float(np.median(sat))
+        sat_mad = max(float(np.median(np.abs(sat - sat_med))), 1.0)
+        mask = ((lum >= bg + max(mad * 3.0, (float(lum.max()) - bg) * 0.10))
+                & (sat <= sat_med + sat_mad * 3.0))
+        labels, num = ndimage.label(mask, structure=np.ones((3, 3), dtype=int))
+        if num == 0:
+            return False
+        counts = np.bincount(labels.ravel())
+        panel_w = w - x0
+        for lb, sl in enumerate(ndimage.find_objects(labels), 1):
+            if sl is None:
+                continue
+            ys, xs = sl
+            bw, bh = xs.stop - xs.start, ys.stop - ys.start
+            if (bw >= panel_w * 0.30 and bw * 0.03 <= bh <= panel_w * 0.15
+                    and bw >= bh * 2 and counts[lb] >= bw * bh * 0.45):
+                return True
+        return False
+
+    @staticmethod
     def _detect_dm_inbox_bar_arr(
         arr: np.ndarray,
     ) -> Optional[tuple[int, int, int, int]]:
-        """检测「消息」会话列表顶部灰色搜索条，返回 (minx, miny, maxx, maxy)。"""
+        """检测「消息」会话列表顶部灰色搜索条，返回 (minx, miny, maxx, maxy)。
+
+        页面门控：个人私聊页有底部输入条、没有顶部搜索条，直接返回 None；
+        候选灰条还须贴近右侧面板右缘（按灰条自身宽度相对判断），
+        排除视频顶部搜索框下方的同色横条。
+        """
+        if DouyinWorker._has_bottom_dm_input_arr(arr):
+            return None
         h, w = arr.shape[:2]
         # 不假定消息面板固定在最右 24%：在右半区按灰色长条形状动态定位
         x0, x1 = int(w * 0.50), w
@@ -3159,6 +3223,13 @@ class DouyinWorker:
             if n * step * step < bw * bh * 0.45:
                 continue
             if not (w * 0.12 <= bw <= w * 0.28 and h * 0.02 <= bh <= h * 0.06):
+                continue
+            # 页面结构证据：搜索条要么贴近右侧面板右缘，要么左端贴近真实竖面板边界；
+            # 视频顶部同色横条既远离右缘、又没有贯穿全高的面板边界
+            panel_edge = DouyinWorker._sustained_panel_edge(arr)
+            if (w - maxx > bw
+                    and (panel_edge is None
+                         or not (minx - bw * 0.5 <= panel_edge <= minx + bw * 0.25))):
                 continue
             if best is None or n > best[0]:
                 best = (n, minx, miny, maxx, maxy)
@@ -4233,19 +4304,22 @@ class DouyinWorker:
         labels, num = ndimage.label(mask, structure=np.ones((3, 3), dtype=int))
         if num == 0:
             return None
-        best: Optional[tuple[int, int, int, int, int]] = None  # (width, minx, miny, maxx, maxy)
+        best: Optional[tuple[float, int, int, int, int]] = None  # (宽高比, minx, miny, maxx, maxy)
         for lb, sl in enumerate(ndimage.find_objects(labels), 1):
             if sl is None:
                 continue
             ys, xs = sl
             bw, bh = xs.stop - xs.start, ys.stop - ys.start
-            if bw < bh * 3 or bw < (x1 - x0) * 0.03:
+            # 评论 tab 是细下划线：高度相对搜索区很小，排除「关注」等厚红按钮
+            if (bw < bh * 3 or bw < (x1 - x0) * 0.03
+                    or bh > (y1 - y0) * 0.03):
                 continue
             box = (
                 x0 + xs.start, y0 + ys.start, x0 + xs.stop - 1, y0 + ys.stop - 1,
             )
-            if best is None or bw > best[0]:
-                best = (bw, *box)
+            aspect = bw / max(1, bh)  # 红线细长、关注按钮较厚，按细长度选
+            if best is None or aspect > best[0]:
+                best = (aspect, *box)
         return best[1:] if best else None
 
     def _right_panel_left_x(self, arr: np.ndarray) -> Optional[int]:
@@ -4259,62 +4333,17 @@ class DouyinWorker:
         if red is not None:
             minx, _miny, maxx, _maxy = red
             return max(0, int(minx - (maxx - minx) * 0.35))
-        from scipy import ndimage
-
-        win = max(4, int(w * 0.005))
-        lo, hi = int(w * 0.40), int(w * 0.90)
-        if hi + 2 * win > w or hi <= lo + 2 * win:
-            return None
-        y0, y1 = int(h * 0.08), int(h * 0.88)
-        lum = arr[y0:y1].astype(np.float32).mean(axis=2)
-        csum = np.pad(np.cumsum(lum, axis=1), ((0, 0), (1, 0)))
-        # 逐行比较左右邻带亮度并取纵向中位数：真实面板边界贯穿整屏，
-        # 而头像/按钮只占少数行，中位数会自然把它们排除，无需固定亮度阈值
-        left_band = (csum[:, lo - win:hi - win] - csum[:, lo - 2 * win:hi - 2 * win]) / win
-        right_band = (csum[:, lo + 2 * win:hi + 2 * win] - csum[:, lo + win:hi + win]) / win
-        prof = ndimage.uniform_filter1d(
-            left_band - right_band, size=max(3, int(h * 0.02)), axis=0,
-        )
-        sustained = np.median(prof, axis=0)
-        idx = lo + int(np.argmax(sustained))
-        drop_x = idx + win // 2
-        # 显著性同时要求超过本图噪声基线、且达到本图纵向差异动态范围的一定比例
-        contrast = float(np.max(sustained) - np.min(sustained))
-        drop_ok = (
-            float(sustained[idx - lo]) > self._noise_baseline(sustained)
-            and float(sustained[idx - lo]) >= contrast * 0.25
-        )
-        drop_strength = (float(sustained[idx - lo]) - float(np.median(sustained))) / max(
-            float(np.median(np.abs(sustained - np.median(sustained)))), 1e-3
-        )
-
+        drop_x = self._sustained_panel_edge(arr)
         bar = self._detect_dm_inbox_bar_arr(arr)
         bar_x: Optional[int] = None
-        bar_strength = -1.0
+        bw = 0
         if bar is not None:
             minx, miny, maxx, maxy = bar
             bw, bh = maxx - minx + 1, maxy - miny + 1
-            # 灰条下方同列区域应与右侧面板背景一致：顶部搜索框下的视频横条
-            # 下方是亮视频，与暗面板背景差异显著，会在此被否决。
-            ry0, ry1 = maxy + bh // 2, min(h, maxy + bh + bh // 2)
-            right_band = arr[ry0:ry1, max(0, w - bw):].astype(np.float32)
-            below = arr[ry0:ry1, minx:maxx].astype(np.float32)
-            if right_band.size and below.size:
-                ref_med = float(np.median(right_band))
-                ref_mad = float(np.median(np.abs(right_band - ref_med)))
-                diff = abs(float(np.median(below)) - ref_med)
-                # 相对本图面板背景自身波动衡量一致性，不用固定亮度差
-                bar_strength = ref_mad / max(diff, 1e-3)
-                if diff <= self._noise_baseline(np.abs(right_band - ref_med)):
-                    bar_x = max(lo, minx - bh)
-
-        if bar_x is not None and (
-                not drop_ok or abs(bar_x - drop_x) <= bw
-                or bar_strength >= drop_strength):
+            bar_x = max(int(w * 0.40), minx - bh)
+        if bar_x is not None and (drop_x is None or abs(bar_x - drop_x) <= bw):
             return bar_x
-        if drop_ok:
-            return drop_x
-        return bar_x
+        return drop_x if drop_x is not None else bar_x
 
     def _panel_crop_ratio(
         self, arr: np.ndarray, key: str = "comment_panel",

@@ -5,6 +5,9 @@
 
 ## v3.3.27 (2026-12-28)
 
+- **[适配] 消息搜索条页面门控，排除视频顶部假灰条**：`_detect_dm_inbox_bar_arr` 增加页面门控（底部有私信输入条时不找顶部搜索条）+ 面板结构证据（贴右缘或左端贴近全高持续亮度边界），`_comments_tab_red_bounds` 改按细长度选红线避免把「关注」按钮当评论 tab；假条帧 dy_recover/dy_wait/dy_verify_recheck 均返回 None，真条帧 dy_inbox_wait/dy_inbox_settled 保持命中。
+  涉及：`douyin_worker.py`(_detect_dm_inbox_bar_arr/_has_bottom_dm_input_arr/_sustained_panel_edge/_comments_tab_red_bounds/_right_panel_left_x) `tests/test_douyin_worker.py`（新增 1 例）
+
 - **[评论] 评论 tab 红线锚定面板左界，修复误点作者头像进作品页**：视频右边缘亮度跃降比评论面板边界更强，导致裁剪从 1633 开始把左侧「AI/作者头像/爱心」操作列纳入，作者头像被当评论头像点开作品页。现 `_comments_tab_red_bounds` 动态检出顶部评论红线并以红线宽度推导面板左界（dy_2 得 2139），Hough 兜底仅允许落在大圆层已确认的头像列上；同时修复同行多个大圆时 `rows` 元组赋值 TypeError。
   涉及：`douyin_worker.py`(_comments_tab_red_bounds/_right_panel_left_x/_detect_comment_avatars_arr) `tests/test_douyin_worker.py`（新增 1 例）
 

@@ -3108,8 +3108,9 @@ def test_dynamic_panel_left_boundary():
     assert 0.60 <= ratio[0] <= 0.64
     assert w._panel_arr(arr, "comment_panel").shape[1] == 3024 - int(3024 * ratio[0])
 
-    bar = np.full((1674, 3024, 3), (30, 32, 40), dtype=np.uint8)
-    bar[160:220, 1650:2100] = (70, 71, 80)  # 消息搜索条从 0.55w 开始
+    bar = np.full((1674, 3024, 3), (120, 110, 100), dtype=np.uint8)
+    bar[:, 1650:] = (30, 32, 40)            # 右侧暗面板从 0.55w 开始
+    bar[160:220, 1650:2100] = (70, 71, 80)  # 消息搜索条贴着面板左界
     assert 0.52 <= w._right_panel_left_x(bar) / 3024 <= 0.55
 
 
@@ -3489,6 +3490,19 @@ def test_comment_tab_red_anchor_excludes_author_avatar():
     got = w._detect_comment_avatars_arr(w._panel_arr(arr, "comment_panel"))
     assert len(got) == 3, got
     assert all(x + w._right_panel_left_x(arr) > 2100 for x, _y in got)
+
+
+def test_false_top_gray_bar_not_detected_as_inbox_search():
+    """视频顶部搜索框下方的同色灰横条不应被当成消息搜索条"""
+    import numpy as np
+    from PIL import Image, ImageDraw
+
+    img = Image.new("RGB", (3024, 1674), (28, 30, 40))
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle((1190, 16, 1930, 105), radius=30, fill=(57, 58, 67))
+    d.rectangle((1512, 126, 2008, 168), fill=(67, 70, 78))  # 视频顶部假灰条
+    d.rectangle((2161, 227, 2223, 232), fill=(235, 50, 60))  # 评论 tab 红线
+    assert DouyinWorker._detect_dm_inbox_bar_arr(np.asarray(img)) is None
 
 
 def test_giant_input_bar_blob_does_not_poison_avatar_scale():
