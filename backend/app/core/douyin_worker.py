@@ -1856,58 +1856,155 @@ class DouyinWorker:
             return None
         return int(sum(c[5] for c in best_items) / len(best_items))
 
-    def _detect_feed_comment_icon_arr(self, arr: np.ndarray) -> Optional[tuple[int, int]]:
-        """确定性检测视频页右侧竖排白色图标中的评论气泡（爱心与收藏之间）。
+    @staticmethod
+    def _comment_bubble_score(
+        arr: np.ndarray, box: tuple[int, int, int, int],
+    ) -> float:
+        """按「封闭亮轮廓 + 内部水平等距暗孔（三个点）」给图标打评论气泡分。
 
-        优先识别评论气泡轮廓内的 3 个圆点孔洞，与爱心/收藏/分享/听抖音互斥；
-        旧版简化图标没有孔洞时，才按竖排顺序兜底，避免新增「听抖音」后错点收藏。
+        亮暗分界取本图标自身亮度分位中点，不写死像素亮度或面积；与图标所处
+        顺序/数量无关，爱心、星星、箭头、耳机均无多孔洞。
         """
+        from scipy import ndimage
+
+        x0, y0, x1, y1 = box
+        sub = arr[y0:y1 + 1, x0:x1 + 1].astype(np.int16)
+        if sub.size == 0:
+            return 0.0
+        lum = sub.mean(axis=2)
+        thr = float((np.quantile(lum, 0.25) + np.quantile(lum, 0.75)) / 2)
+        labels, num = ndimage.label(lum < thr, structure=np.ones((3, 3), dtype=int))
+        if num == 0:
+            return 0.0
+        border = set(np.unique(np.r_[
+            labels[0, :], labels[-1, :], labels[:, 0], labels[:, -1],
+        ]))
+        counts = np.bincount(labels.ravel())
+        icon_area = (x1 - x0 + 1) * (y1 - y0 + 1)
+        holes: list[tuple[float, float]] = []
+        for lb, sl in enumerate(ndimage.find_objects(labels), 1):
+            if sl is None or lb in border:
+                continue
+            area = int(counts[lb])
+            if not (icon_area * 0.004 <= area <= icon_area * 0.12):
+                continue
+            ys, xs = sl
+            bw, bh = xs.stop - xs.start, ys.stop - ys.start
+            if not (0.5 <= bw / max(1, bh) <= 2.0):
+                continue
+            holes.append(((xs.start + xs.stop) / 2.0, (ys.start + ys.stop) / 2.0))
+        if not (2 <= len(holes) <= 4):
+            return 0.0
+        ys = [h[1] for h in holes]
+        xs = sorted(h[0] for h in holes)
+        y_spread = (max(ys) - min(ys)) / max(1, y1 - y0)
+        gaps = [xs[i + 1] - xs[i] for i in range(len(xs) - 1)]
+        gap_ratio = max(gaps) / max(1.0, min(gaps))
+        return len(holes) - y_spread * 2.0 - (gap_ratio - 1.0) * 2.0
+
+    def _vlm_numbered_feed_icon_center(
+        self, arr: np.ndarray, roi: tuple[int, int, int, int],
+        boxes: list[tuple[int, int, int, int]],
+    ) -> Optional[tuple[int, int]]:
+        """像素形状无法判别时，画红圈编号让 VLM 只认哪个是评论气泡，取对应像素中心。"""
+        if not boxes or getattr(self.vlm, "mode", "") == "disabled":
+            return None
+        from app.utils.paths import get_data_dir
+        from PIL import Image, ImageDraw
+
+        x0, y0, x1, y1 = roi
+        crop = Image.fromarray(arr[y0:y1, x0:x1])
+        crop_path = get_data_dir() / "screenshots" / "dy_feed_icons.png"
+        labeled_path = get_data_dir() / "screenshots" / "dy_feed_icons_labeled.png"
+        crop_path.parent.mkdir(parents=True, exist_ok=True)
+        crop.save(crop_path)
+        centers = [((bx0 + bx1) // 2 - x0, (by0 + by1) // 2 - y0)
+                   for bx0, by0, bx1, by1 in boxes]
+        self._annotate_comment_avatars(str(crop_path), centers, str(labeled_path))
+        try:
+            result = self.vlm.recognize_numbered_feed_icon(str(labeled_path), len(boxes))
+            idx = int(result.get("index", 0)) if isinstance(result, dict) else 0
+        except Exception as e:
+            logger.warning("VLM 编号评论图标识别失败: %s", e)
+            return None
+        if not (1 <= idx <= len(boxes)):
+            return None
+        bx0, by0, bx1, by1 = boxes[idx - 1]
+        return (bx0 + bx1) // 2, (by0 + by1) // 2
+
+    def _detect_feed_comment_icon_arr(self, arr: np.ndarray) -> Optional[tuple[int, int]]:
+        """按「封闭气泡 + 三个点」形状识别右侧评论图标，不用竖排顺序/数量。
+
+        主判据为像素孔洞分数（确定性坐标、零 VLM 开销）；模糊帧才用编号 VLM
+        认语义编号并取对应像素中心，二者都不依赖图标在列表中的位置。
+        """
+        from scipy import ndimage
+
         h, w = arr.shape[:2]
         col_x = self._detect_feed_action_column(arr)
         if col_x is not None:
             roi = (
-                max(0, col_x - int(w * 0.045)), int(h * 0.32),
-                min(w, col_x + int(w * 0.045)), int(h * 0.88),
+                max(0, col_x - int(w * 0.050)), int(h * 0.28),
+                min(w, col_x + int(w * 0.050)), int(h * 0.90),
             )
         else:
-            roi = (int(w * 0.90), int(h * 0.35), int(w * 0.99), int(h * 0.85))
-        comps = self._bright_clusters_arr(arr, roi, thr=190)
-        cands = [
-            c for c in comps
-            if 80 <= c[0] <= 1200
-            and 0.008 * w <= (c[3] - c[1]) <= 0.030 * w
-            and 0.008 * w <= (c[4] - c[2]) <= 0.030 * w
-        ]
-        cands.sort(key=lambda c: c[6])
-        merged: list = []
-        for c in cands:
-            if merged and abs(c[6] - merged[-1][6]) < int(h * 0.03):
-                continue
-            merged.append(c)
-
-        from scipy import ndimage
-        for c in merged:
-            x0, y0, x1, y1 = c[1:5]
-            sub = arr[y0:y1 + 1, x0:x1 + 1].astype(np.int16)
-            mask = (sub.min(axis=2) >= 190) & ((sub.max(axis=2) - sub.min(axis=2)) <= 22)
-            labels, num = ndimage.label(~mask)
-            border = set(np.unique(np.r_[
-                labels[0, :], labels[-1, :], labels[:, 0], labels[:, -1],
-            ]))
-            holes = [
-                int((labels == lb).sum()) for lb in range(1, num + 1)
-                if lb not in border and int((labels == lb).sum()) >= 2
-            ]
-            if 2 <= len(holes) <= 4:
-                return c[5], c[6]
-
-        if len(merged) == 5:
-            icon = merged[2]
-        elif len(merged) == 6:
-            icon = merged[3]
-        else:
+            roi = (int(w * 0.88), int(h * 0.32), int(w * 0.99), int(h * 0.88))
+        x0, y0, x1, y1 = roi
+        step = 2
+        sub = arr[y0:y1:step, x0:x1:step].astype(np.int16)
+        lum = sub.mean(axis=2)
+        med = float(np.median(lum))
+        mad = max(float(np.median(np.abs(lum - med))), 1.0)
+        base = med + max(mad * 3.0, (float(lum.max()) - med) * 0.50)
+        sat = sub.max(axis=2) - sub.min(axis=2)
+        bright_sat = sat[lum >= base]
+        sat_med = float(np.median(bright_sat)) if bright_sat.size else float(np.median(sat))
+        sat_mad = float(np.median(np.abs(bright_sat - sat_med))) if bright_sat.size else 0.0
+        mask = (lum >= base) & (sat <= sat_med + max(sat_mad * 3.0, sat_med * 2.0))
+        labels, num = ndimage.label(mask, structure=np.ones((3, 3), dtype=int))
+        if num == 0:
             return None
-        return icon[5], icon[6]
+        counts = np.bincount(labels.ravel())
+        icon_min, icon_max = 0.008 * w, 0.040 * w
+        parts: list[tuple[int, int, int, int, int]] = []
+        for lb, sl in enumerate(ndimage.find_objects(labels), 1):
+            if sl is None:
+                continue
+            ys, xs = sl
+            bw, bh = (xs.stop - xs.start) * step, (ys.stop - ys.start) * step
+            if not (icon_min <= bw <= icon_max and icon_min <= bh <= icon_max):
+                continue
+            if counts[lb] * step * step < bw * bh * 0.25:
+                continue
+            parts.append((
+                x0 + xs.start * step, y0 + ys.start * step,
+                x0 + (xs.stop - 1) * step, y0 + (ys.stop - 1) * step,
+                counts[lb],
+            ))
+        # 同一图标可能被拆成多个亮块，按 y 邻近合并为一个候选框
+        parts.sort(key=lambda p: (p[1] + p[3]) / 2)
+        boxes: list[list[int]] = []
+        for px0, py0, px1, py1, _n in parts:
+            cy = (py0 + py1) / 2
+            for box in boxes:
+                if abs(cy - (box[1] + box[3]) / 2) <= (box[3] - box[1]) * 0.6:
+                    box[0] = min(box[0], px0)
+                    box[1] = min(box[1], py0)
+                    box[2] = max(box[2], px1)
+                    box[3] = max(box[3], py1)
+                    break
+            else:
+                boxes.append([px0, py0, px1, py1])
+        box_tuples = [tuple(b) for b in boxes]
+        best_box = None
+        best_score = 0.0
+        for box in box_tuples:
+            score = self._comment_bubble_score(arr, box)
+            if score > best_score:
+                best_score, best_box = score, box
+        if best_box is not None and best_score >= 1.5:
+            return (best_box[0] + best_box[2]) // 2, (best_box[1] + best_box[3]) // 2
+        return self._vlm_numbered_feed_icon_center(arr, roi, box_tuples)
 
     def _detect_feed_comment_icon(self, shot: str) -> Optional[tuple[int, int]]:
         try:

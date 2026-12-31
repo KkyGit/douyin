@@ -5,6 +5,9 @@
 
 ## v3.3.27 (2026-12-28)
 
+- **[视频] 评论图标改按形状/语义识别，删除竖排序号兜底**：`_comment_bubble_score` 按「封闭亮轮廓 + 内部水平等距 2~4 个暗孔（三个点）」给每个图标打分，亮暗分界取本图标分位中点；判不出时才画红圈编号请 VLM 认哪个是评论气泡（`recognize_numbered_feed_icon`），落点仍取对应像素中心不让 VLM 报坐标；彻底删除 `merged[2]/merged[3]` 顺序依赖。
+  涉及：`douyin_worker.py`(_comment_bubble_score/_vlm_numbered_feed_icon_center/_detect_feed_comment_icon_arr) `vlm.py` `tests/test_douyin_worker.py`
+
 - **[视频] 移除自动关闭「连播」**：按用户要求由人工处理连播开关，删除 `_detect_autoplay_toggle_arr`、`_disable_autoplay_if_on` 及打开评论区/识别评论前的两处调用，不再点底部红色区域，避免不同屏幕下误点。
   涉及：`douyin_worker.py` `tests/test_douyin_worker.py`
 

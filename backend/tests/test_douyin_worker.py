@@ -1330,29 +1330,44 @@ def test_search_and_open_video(monkeypatch):
     vlm2.find_douyin_element.assert_not_called()
 
 
-def test_detect_feed_comment_icon_arr():
-    """优先按评论气泡孔洞定位；简化图标才按顺序兼容不同页面高度"""
+def test_detect_feed_comment_icon_by_holes_not_position():
+    """按气泡孔洞识别评论图标，与图标数量、排列顺序无关"""
     import numpy as np
 
+    def make_icons(count, bubble_idx, height=1400, width=3024, base_y=500, gap=160):
+        arr = np.full((height, width, 3), (25, 27, 36), dtype=np.uint8)
+        centers = []
+        for i in range(count):
+            cx, cy = 2781, base_y + i * gap
+            arr[cy - 26:cy + 27, cx - 26:cx + 27] = (240, 240, 240)
+            if i == bubble_idx:
+                for dx in (-11, 0, 11):
+                    arr[cy - 4:cy + 5, cx + dx - 4:cx + dx + 5] = (25, 27, 36)
+            centers.append((cx, cy))
+        return arr, centers
+
     w, *_ = make_worker()
-    arr = np.full((1000, 1000, 3), (25, 27, 36), dtype=np.uint8)
-    for cy in (380, 480, 580, 680, 780):
-        arr[cy - 12:cy + 12, 958:982] = (240, 240, 240)
-    assert w._detect_feed_comment_icon_arr(arr) == (969, 579)
+    for count, idx in ((5, 4), (7, 1), (4, 2)):
+        arr, centers = make_icons(count, idx)
+        assert w._detect_feed_comment_icon_arr(arr) == centers[idx]
 
-    # 6 个图标（含未带红点的头像）时取第 4 个
-    arr2 = np.full((1000, 1000, 3), (25, 27, 36), dtype=np.uint8)
-    for cy in (360, 440, 520, 600, 680, 760):
-        arr2[cy - 12:cy + 12, 958:982] = (240, 240, 240)
-    assert w._detect_feed_comment_icon_arr(arr2) == (969, 599)
 
-    # 新版「听抖音」使评论成为第 2 个候选：按 3 个内部孔洞识别，不能误点第 3 个收藏
-    arr3 = np.full((1000, 1000, 3), (25, 27, 36), dtype=np.uint8)
-    for cy in (380, 480, 580, 680, 780):
-        arr3[cy - 12:cy + 12, 958:982] = (240, 240, 240)
-    for cx in (962, 969, 976):
-        arr3[478:482, cx - 2:cx + 2] = (25, 27, 36)
-    assert w._detect_feed_comment_icon_arr(arr3) == (969, 479)
+def test_detect_feed_comment_icon_vlm_numbered_fallback(monkeypatch):
+    """孔洞不可辨时用 VLM 认编号，落点仍取对应像素中心而非 VLM 坐标"""
+    import numpy as np
+
+    arr = np.full((1400, 3024, 3), (25, 27, 36), dtype=np.uint8)
+    centers = []
+    for i in range(5):
+        cx, cy = 2781, 500 + i * 160
+        arr[cy - 26:cy + 27, cx - 26:cx + 27] = (240, 240, 240)
+        centers.append((cx, cy))
+    w, vlm, _browser, _ = make_worker()
+    monkeypatch.setattr(
+        vlm, "recognize_numbered_feed_icon",
+        lambda path, count: {"index": 3},
+    )
+    assert w._detect_feed_comment_icon_arr(arr) == centers[2]
 
 
 def test_detect_search_first_video_arr():
@@ -3233,6 +3248,18 @@ def test_vlm_match_comment_intent_parses(monkeypatch):
     )
     data = engine.match_comment_intent("/tmp/crop.png", "有链接吗", ["怎么买"], [], "any")
     assert data["matched"] is True and data["keyword"] == "怎么买"
+
+
+def test_vlm_numbered_feed_icon_parses(monkeypatch):
+    """VLM 编号图标识别只返回有效编号，不输出坐标"""
+    from app.core.vlm import VLMEngine
+
+    engine = object.__new__(VLMEngine)
+    engine.mode = "remote"
+    monkeypatch.setattr(engine, "_call_with_retry", lambda *a, **k: {"index": 3})
+    assert engine.recognize_numbered_feed_icon("/tmp/crop.png", 5) == {"index": 3}
+    monkeypatch.setattr(engine, "_call_with_retry", lambda *a, **k: {"index": 9})
+    assert engine.recognize_numbered_feed_icon("/tmp/crop.png", 5) == {"index": 0}
 
 
 def test_action_send_dm_reopens_profile_to_reach_direct_chat(monkeypatch):
