@@ -792,7 +792,7 @@ class DouyinWorker:
         if not isinstance(raw, dict) or "error" in raw:
             logger.warning("主页身份信息识别异常(%s): %s", target, raw)
             return False, "主页身份识别失败", {}
-        uid = normalize_douyin_uid(raw.get("douyin_id"))
+        uid = self._sanitize_profile_uid(raw.get("douyin_id"), raw)
         if uid:
             self._pending_uid = uid
         info = {
@@ -808,6 +808,19 @@ class DouyinWorker:
         self._flow_add(judgment=f"主页身份校验{'通过' if ok else '不通过'}({reason or '符合筛选'})")
         return ok, reason, info
 
+    @staticmethod
+    def _sanitize_profile_uid(uid: Any, raw: Any = None) -> str:
+        """校验 VLM 读出的抖音号，拒收与主页其它统计数字重复/带单位的误读。"""
+        norm = normalize_douyin_uid(uid)
+        if not norm or not isinstance(raw, dict):
+            return norm
+        for key in ("works_count", "following_count", "followers_count", "likes_count"):
+            other = normalize_douyin_uid(raw.get(key))
+            if other and norm == other:
+                logger.warning("抖音号疑似误读为%s(%s)，不采信", key, norm)
+                return ""
+        return norm
+
     def _read_profile_uid(self, shot: str) -> str:
         """读取当前主页的抖音号作为稳定身份主键（已识别过则复用，避免重复 VLM）"""
         if self._pending_uid:
@@ -815,7 +828,7 @@ class DouyinWorker:
         try:
             crop_path, _, _ = self._crop(shot, tuple(self.crop["profile_top"]))
             raw = self.vlm.recognize_douyin_profile_info(crop_path)
-            uid = normalize_douyin_uid(raw.get("douyin_id")) if isinstance(raw, dict) else ""
+            uid = self._sanitize_profile_uid(raw.get("douyin_id"), raw) if isinstance(raw, dict) else ""
             if uid:
                 self._pending_uid = uid
                 logger.info("主页抖音号识别: %s", uid)

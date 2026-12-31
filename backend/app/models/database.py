@@ -481,12 +481,18 @@ def normalize_douyin_username(username: str) -> str:
 
 
 def normalize_douyin_uid(uid: str) -> str:
-    """抖音号归一化：只保留字母数字并大写，去除空格与「抖音号：」等前缀。"""
+    """抖音号归一化：只保留字母数字并大写，去除空格与「抖音号：」等前缀。
+
+    带「万/千/k/w」等数量单位的是粉丝/获赞数而非抖音号，直接拒绝，
+    避免 VLM 把统计数字误当身份主键污染去重。
+    """
     raw = str(uid or "").strip()
     if "：" in raw:
         raw = raw.split("：", 1)[-1]
     if ":" in raw:
         raw = raw.split(":", 1)[-1]
+    if any(ch in raw for ch in "万千kwKW."):
+        return ""
     return "".join(ch for ch in raw.upper() if ch.isalnum())
 
 

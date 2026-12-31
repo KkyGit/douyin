@@ -5,6 +5,9 @@
 
 ## v3.3.27 (2026-12-28)
 
+- **[去重] 抖音号误读校验**：`normalize_douyin_uid` 拒绝带「万/千/k/w/.」等数量单位的文本；Worker `_sanitize_profile_uid` 拒绝与同页作品/关注/粉丝/获赞数相同的抖音号，避免 VLM 把统计数字误当身份主键污染去重，失败时回退头像签名/昵称。
+  涉及：`database.py` `douyin_worker.py` `tests/test_douyin_worker.py`（新增 1 例）
+
 - **[去重] 抖音号主键 + 头像/符号兜底，修复纯表情昵称反复私信**：中心库 `douyin_messages` / `douyin_click_events` 增 `douyin_uid`、`avatar_sig` 列与 `(account, douyin_uid)` 索引（幂等迁移，PostgreSQL/SQLite 兼容）；主页阶段读取 `douyin_id` 先按 uid 精确判重再决定是否点私信，发送落库写入 uid/头像签名；`is_douyin_user_messaged_recently` 按 uid → 头像 → 昵称优先级判重；纯表情/符号昵称归一化退化为去空白/变体符的符号身份键，不再归一化为空导致内存与数据库去重短路。
   涉及：`database.py` `douyin_worker.py` `tests/test_douyin_worker.py`（新增 2 例）
 

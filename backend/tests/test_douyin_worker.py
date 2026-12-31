@@ -3522,6 +3522,22 @@ def test_profile_uid_dedup_skips_before_dm(monkeypatch):
     assert w._pending_user == ""
 
 
+def test_profile_uid_rejects_misread_counts(monkeypatch):
+    """VLM 把粉丝/获赞等统计数误当抖音号时不采信，回退头像/昵称去重"""
+    w, vlm, _browser, _ = make_worker()
+    sample = {
+        "username": "测试", "works_count": "0", "following_count": "360",
+        "followers_count": "53", "likes_count": "39",
+    }
+    assert DouyinWorker._sanitize_profile_uid("53", sample) == ""
+    assert DouyinWorker._sanitize_profile_uid("1.2万", sample) == ""
+    assert DouyinWorker._sanitize_profile_uid("60658294", sample) == "60658294"
+
+    vlm.recognize_douyin_profile_info.return_value = {**sample, "douyin_id": "53"}
+    assert w._read_profile_uid("/tmp/dy.png") == ""
+    assert w._pending_uid == ""
+
+
 def test_hough_avatar_fallback_when_components_merge_with_text():
     """头像与昵称粘连导致连通域漏检时，Hough 圆列兜底检出真实头像列"""
     import numpy as np
