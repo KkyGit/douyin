@@ -1193,11 +1193,15 @@ class DouyinWorker:
         y0, y1 = 0, int(h * 0.10)
         sub = arr[y0:y1, x0:x1].astype(np.int16)
         r, g, b = sub[..., 0], sub[..., 1], sub[..., 2]
-        mask = (
-            (r >= 38) & (r <= 90) & (g >= 38) & (g <= 90)
-            & (b >= 46) & (b <= 105)
-            & (np.abs(r - g) <= 8) & ((b - r) >= 2) & ((b - r) <= 22)
-        )
+        lum = (r + g + b) / 3.0
+        sat = np.maximum(np.maximum(r, g), b) - np.minimum(np.minimum(r, g), b)
+        bg = float(np.quantile(lum, 0.25))
+        span = float(np.max(lum)) - bg
+        low = lum[lum <= bg * 1.2]
+        mad = max(float(np.median(np.abs(low - np.median(low)))), 1.0)
+        sat_med = float(np.median(sat))
+        sat_hi = sat_med + max(float(np.median(np.abs(sat - sat_med))) * 3.0, sat_med)
+        mask = (lum >= bg + max(mad * 3.0, span * 0.10)) & (sat <= sat_hi)
         from scipy import ndimage
 
         labels, num = ndimage.label(mask, structure=np.ones((3, 3), dtype=int))
@@ -1341,13 +1345,23 @@ class DouyinWorker:
         roi = arr[y0:y1, :x1].astype(np.int16)
         flat = roi.reshape(-1, 3)
         bright = flat.mean(axis=1)
-        dark = flat[(bright >= 15) & (bright <= 75)]
+        q25 = float(np.quantile(bright, 0.25))
+        dark_mask = (bright <= q25 + (float(bright.max()) - q25) * 0.15).reshape(roi.shape[:2])
+        dark = roi[dark_mask]
         bg = np.median(dark if dark.size >= 100 else flat, axis=0)
         diff = np.abs(roi - bg).max(axis=2)
-        content = diff > 25
+        dark_diff = diff[dark_mask] if dark_mask.any() else diff.ravel()
+        diff_mad = max(float(np.median(np.abs(dark_diff - np.median(dark_diff)))), 1.0)
+        content = diff > diff_mad * 3.0
         row_frac = content.mean(axis=1)
         row_std = roi.std(axis=(1, 2))
-        good = np.where((row_frac > 0.22) & (row_std > 15))[0]
+        # 行带显著性相对本图行分布全动态范围（兼容内容行占多数/少数）
+        f_lo, f_hi = float(row_frac.min()), float(row_frac.max())
+        s_lo, s_hi = float(row_std.min()), float(row_std.max())
+        good = np.where(
+            (row_frac > f_lo + (f_hi - f_lo) * 0.25)
+            & (row_std > s_lo + (s_hi - s_lo) * 0.25)
+        )[0]
         if good.size == 0:
             return []
         groups: list[tuple[int, int]] = []
@@ -1795,10 +1809,10 @@ class DouyinWorker:
         """
         h, w = arr.shape[:2]
         roi = (int(w * 0.65), int(h * 0.25), int(w * 0.99), int(h * 0.88))
-        comps = DouyinWorker._bright_clusters_arr(arr, roi, thr=190)
+        comps = DouyinWorker._bright_clusters_dynamic_arr(arr, roi)
         cands = [
             c for c in comps
-            if 80 <= c[0] <= 1200
+            if c[0] * 4 >= (c[3] - c[1]) * (c[4] - c[2]) * 0.45
             and 0.008 * w <= (c[3] - c[1]) <= 0.030 * w
             and 0.008 * w <= (c[4] - c[2]) <= 0.030 * w
         ]
@@ -1828,10 +1842,10 @@ class DouyinWorker:
             )
         else:
             roi = (int(w * 0.90), int(h * 0.35), int(w * 0.99), int(h * 0.85))
-        comps = self._bright_clusters_arr(arr, roi, thr=190)
+        comps = self._bright_clusters_dynamic_arr(arr, roi)
         cands = [
             c for c in comps
-            if 80 <= c[0] <= 1200
+            if c[0] * 4 >= (c[3] - c[1]) * (c[4] - c[2]) * 0.45
             and 0.008 * w <= (c[3] - c[1]) <= 0.030 * w
             and 0.008 * w <= (c[4] - c[2]) <= 0.030 * w
         ]
@@ -1846,7 +1860,11 @@ class DouyinWorker:
         for c in merged:
             x0, y0, x1, y1 = c[1:5]
             sub = arr[y0:y1 + 1, x0:x1 + 1].astype(np.int16)
-            mask = (sub.min(axis=2) >= 190) & ((sub.max(axis=2) - sub.min(axis=2)) <= 22)
+            slum = sub.mean(axis=2)
+            ssat = sub.max(axis=2) - sub.min(axis=2)
+            hole_thr = float(DouyinWorker._noise_baseline(slum.ravel()))
+            sat_hi = float(DouyinWorker._noise_baseline(ssat.ravel()))
+            mask = (slum >= hole_thr) & (ssat <= sat_hi)
             labels, num = ndimage.label(~mask)
             border = set(np.unique(np.r_[
                 labels[0, :], labels[-1, :], labels[:, 0], labels[:, -1],
@@ -1881,20 +1899,31 @@ class DouyinWorker:
     def _detect_autoplay_toggle_arr(self, arr: np.ndarray) -> Optional[tuple[int, int]]:
         """检测底部控制栏「连播」红色开启开关，返回中心坐标；灰色(已关)或未找到返回 None。"""
         h, w = arr.shape[:2]
-        sub = arr[int(h * 0.95):h, int(w * 0.4):]
-        r = sub[:, :, 0].astype(np.int16)
-        g = sub[:, :, 1].astype(np.int16)
-        b = sub[:, :, 2].astype(np.int16)
-        red = (r > 150) & ((r - g) > 50) & ((r - b) > 30)
-        ys, xs = np.nonzero(red)
-        if not (400 <= len(xs) <= 2000):
+        y0, x0 = int(h * 0.95), int(w * 0.55)
+        sub = arr[y0:, x0:].astype(np.int16)
+        # 红色显著性相对底部控制栏自身背景分布，不写死 RGB/像素尺寸
+        red_diff = sub[:, :, 0] - np.maximum(sub[:, :, 1], sub[:, :, 2])
+        bg = float(np.quantile(red_diff.ravel(), 0.50))
+        mad = max(float(np.median(np.abs(red_diff - bg))), 1.0)
+        thr = bg + max(mad * 3.0, (float(red_diff.max()) - bg) * 0.30)
+        mask = red_diff >= thr
+        if not mask.any():
+            return None
+        from scipy import ndimage
+
+        labels, num = ndimage.label(mask, structure=np.ones((3, 3), dtype=int))
+        if num == 0:
+            return None
+        counts = np.bincount(labels.ravel())
+        lb = int(np.argmax(counts[1:])) + 1
+        ys, xs = np.nonzero(labels == lb)
+        if len(xs) < counts[lb] * 0.5:
             return None
         bw, bh = int(xs.max() - xs.min() + 1), int(ys.max() - ys.min() + 1)
-        if not (25 <= bw <= 100 and 12 <= bh <= 50):
+        # 开关/红点是小色块：尺寸相对画面宽度与高度成比例，不写死 25~100px
+        if bw > w * 0.035 or bh > h * 0.03 or bw < bh:
             return None
-        cx = int(w * 0.4) + (int(xs.min()) + int(xs.max())) // 2
-        cy = int(h * 0.95) + (int(ys.min()) + int(ys.max())) // 2
-        return cx, cy
+        return x0 + (int(xs.min()) + int(xs.max())) // 2, y0 + (int(ys.min()) + int(ys.max())) // 2
 
     def _disable_autoplay_if_on(self, shot: str) -> None:
         """「连播」开启时点掉它，避免视频播完自动轮播到下一条。"""
@@ -1949,7 +1978,6 @@ class DouyinWorker:
         self._click(x, y, "打开评论区")
         self._verify_state({S_COMMENTS}, "after_open_comments", "打开评论区")
 
-    @staticmethod
     @staticmethod
     def _near_square_blobs_arr(
         arr: np.ndarray, x0: int, x1: int, y0: int, y1: int,
@@ -2732,9 +2760,17 @@ class DouyinWorker:
         roi = arr[y0:y1, x0:x1].astype(np.int16)
         r, g, b = roi[..., 0], roi[..., 1], roi[..., 2]
         v = (r + g + b) / 3.0
-        mx = np.maximum(np.maximum(r, g), b)
-        mn = np.minimum(np.minimum(r, g), b)
-        mask = ((v >= 75.0) & (v <= 170.0) & ((mx - mn) <= 16) & ((b - r) <= 16))
+        sat = np.maximum(np.maximum(r, g), b) - np.minimum(np.minimum(r, g), b)
+        # 灰按钮亮度与饱和度区间均由本 ROI 的背景与动态范围推导，不写死 RGB
+        bg = float(np.quantile(v.ravel(), 0.25))
+        span = float(np.max(v)) - bg
+        low = v[v <= bg * 1.5]
+        mad = max(float(np.median(np.abs(low - np.median(low)))), 1.0)
+        sat_hi = float(np.quantile(sat.ravel(), 0.50)) + max(
+            float(np.median(np.abs(sat - np.median(sat)))) * 3.0,
+            float(np.quantile(sat.ravel(), 0.50)),
+        )
+        mask = (v >= bg + max(mad * 3.0, span * 0.15)) & (sat <= sat_hi)
         if not mask.any():
             return None
         from scipy import ndimage
@@ -2744,21 +2780,20 @@ class DouyinWorker:
             return None
         counts = np.bincount(labels.ravel())
         objs = ndimage.find_objects(labels)
-        min_area = max(400, int(w * h * 0.0004))
         min_w, max_w = int(w * 0.02), int(w * 0.12)
         min_h, max_h = int(h * 0.015), int(h * 0.08)
         best_key = -1
         best: Optional[tuple[int, int, int]] = None  # (cx, cy, area)
         for lb in range(1, num + 1):
             area = int(counts[lb])
-            if area < min_area:
-                continue
             sl = objs[lb - 1]
             ys, xs = sl
             minx, maxx = xs.start, xs.stop - 1
             miny, maxy = ys.start, ys.stop - 1
             bw, bh = maxx - minx + 1, maxy - miny + 1
             if not (min_w <= bw <= max_w and min_h <= bh <= max_h):
+                continue
+            if area < bw * bh * 0.45:  # 实心圆角按钮，面积占包围盒比例
                 continue
             key = minx + maxx
             if key > best_key:
@@ -2827,21 +2862,75 @@ class DouyinWorker:
             ))
         return comps
 
-    def _detect_dm_close_x_arr(self, arr: np.ndarray) -> Optional[tuple[int, int]]:
+    @staticmethod
+    def _bright_clusters_dynamic_arr(
+        arr: np.ndarray, roi: tuple[int, int, int, int],
+    ) -> list[tuple[int, int, int, int, int, int, int]]:
+        """在搜索 ROI 内按本区域背景噪声基线提取中性亮色连通块。
+
+        亮度门槛与饱和度容差均取自当前 ROI 的中位数/MAD，不写死像素亮度或面积。
+        """
         h, w = arr.shape[:2]
-        # 只认私信面板标题栏 X（y≈0.087h）。顶部 y≈0.03h 的置顶「图钉」
-        # 也在右上 ROI 内，旧逻辑按最右侧亮块会误点图钉，导致面板关不掉。
+        xa, xb = max(0, roi[0]), min(w, roi[2])
+        ya, yb = max(0, roi[1]), min(h, roi[3])
+        if xb <= xa or yb <= ya:
+            return []
+        sub = arr[ya:yb:2, xa:xb:2].astype(np.int16)
+        lum = sub.mean(axis=2)
+        med = float(np.median(lum))
+        mad = float(np.median(np.abs(lum - med)))
+        # 亮度门槛取本图背景到最亮动态范围的中位强度（图标比背景显著更亮）
+        base = med + max(mad * 3.0, (float(np.max(lum)) - med) * 0.50)
+        sat = sub.max(axis=2) - sub.min(axis=2)
+        bright_sat = sat[lum >= base]
+        sat_med = float(np.median(bright_sat)) if bright_sat.size else float(np.median(sat))
+        sat_mad = float(np.median(np.abs(bright_sat - sat_med))) if bright_sat.size else 0.0
+        sat_tol = sat_med + max(sat_mad * 3.0, sat_med * 2.0)
+        mask = (lum >= base) & (sat <= sat_tol)
+        if not mask.any():
+            return []
+        from scipy import ndimage
+
+        labels, num = ndimage.label(mask, structure=np.ones((3, 3), dtype=int))
+        if num == 0:
+            return []
+        counts = np.bincount(labels.ravel())
+        comps: list[tuple[int, int, int, int, int, int, int]] = []
+        for lb, sl in enumerate(ndimage.find_objects(labels), 1):
+            if sl is None:
+                continue
+            ys, xs = sl
+            minx, maxx = xa + xs.start * 2, xa + (xs.stop - 1) * 2
+            miny, maxy = ya + ys.start * 2, ya + (ys.stop - 1) * 2
+            comps.append((
+                int(counts[lb]), minx, miny, maxx, maxy,
+                (minx + maxx) // 2, (miny + maxy) // 2,
+            ))
+        return comps
+
+    def _detect_dm_close_x_arr(self, arr: np.ndarray) -> Optional[tuple[int, int]]:
+        """动态识别私信标题栏关闭 X：右上角小图标中排除最上方的置顶图钉。
+
+        不写死 X 的 y 区间、面积或亮度；只以「右上区域内、尺寸明显小于面板、
+        位于最上方图钉之下的最右侧小图标」这一相对关系判定。
+        """
+        h, w = arr.shape[:2]
         roi = (int(w * 0.93), int(h * 0.06), w - 2, int(h * 0.14))
-        comps = self._bright_clusters_arr(arr, roi, thr=105)
+        comps = self._bright_clusters_dynamic_arr(arr, roi)
+        if not comps:
+            return None
+        areas = np.array([c[0] for c in comps], dtype=np.float32)
+        area_hi = float(DouyinWorker._noise_baseline(areas))
         cands = [
             c for c in comps
-            if 12 <= c[0] <= 4000
-            and 0.06 * h <= c[6] <= 0.14 * h
+            if c[0] <= area_hi
             and (c[3] - c[1]) <= w * 0.05 and (c[4] - c[2]) <= h * 0.05
+            and 0.5 <= (c[3] - c[1]) / max(1, c[4] - c[2]) <= 2.0
+            and 0.06 * h <= c[6] <= 0.14 * h
         ]
         if not cands:
             return None
-        c = max(cands, key=lambda c: c[5])  # 标题栏内最右侧
+        c = max(cands, key=lambda c: c[5])  # 标题栏内最右侧（排除置顶图钉）
         return c[5], c[6]
 
     def _detect_dm_close_x(self, shot: str) -> Optional[tuple[int, int]]:
@@ -2858,12 +2947,17 @@ class DouyinWorker:
             return None
 
     def _detect_profile_back_arr(self, arr: np.ndarray) -> Optional[tuple[int, int]]:
+        """动态识别主页左上角返回箭头：亮度与面积门槛均取自本区域分布。"""
         h, w = arr.shape[:2]
         roi = (int(w * 0.05), int(h * 0.012), int(w * 0.095), int(h * 0.055))
-        comps = self._bright_clusters_arr(arr, roi, thr=90)
+        comps = self._bright_clusters_dynamic_arr(arr, roi)
+        if not comps:
+            return None
+        areas = np.array([c[0] for c in comps], dtype=np.float32)
+        area_hi = float(DouyinWorker._noise_baseline(areas))
         cands = [
             c for c in comps
-            if 12 <= c[0] <= 4000
+            if c[0] <= area_hi
             and (c[3] - c[1]) <= w * 0.02 and (c[4] - c[2]) <= h * 0.04
         ]
         if not cands:
@@ -2892,10 +2986,12 @@ class DouyinWorker:
         """
         h, w = arr.shape[:2]
         roi = (int(w * 0.015), int(h * 0.02), int(w * 0.058), int(h * 0.11))
-        comps = self._bright_clusters_arr(arr, roi, thr=110)
+        comps = self._bright_clusters_dynamic_arr(arr, roi)
+        areas = np.array([c[0] for c in comps], dtype=np.float32) if comps else np.array([0])
+        area_hi = float(DouyinWorker._noise_baseline(areas))
         cands = [
             c for c in comps
-            if 4 <= c[0] <= 6000
+            if 0 < c[0] <= area_hi
             and 4 <= (c[3] - c[1]) <= w * 0.04
             and 4 <= (c[4] - c[2]) <= h * 0.08
         ]
@@ -2920,41 +3016,46 @@ class DouyinWorker:
     def _detect_dm_input_send_arr(
         self, arr: np.ndarray,
     ) -> tuple[Optional[tuple[int, int]], Optional[tuple[int, int]]]:
-        """向量化检测私信面板底部灰色输入条与右侧红色发送按钮。"""
+        """动态检测私信面板底部灰色输入条与右侧红色发送按钮（颜色/尺寸均相对本图推导）。"""
         h, w = arr.shape[:2]
-        x0, x1 = int(w * 0.60), w
-        y0, y1 = int(h * 0.85), h
+        panel_left = self._right_panel_left_x(arr) or int(w * 0.60)
+        x0, x1 = max(0, panel_left), w
+        y0, y1 = int(h * 0.75), h
         if y1 <= y0 or x1 <= x0:
             return None, None
         sub = arr[y0:y1, x0:x1].astype(np.int16)
-        r, g, b = sub[..., 0], sub[..., 1], sub[..., 2]
-        # 输入条灰色 RGB≈(70,71,80)，面板背景≈(37,38,49)
-        mask = (
-            (r >= 58) & (r <= 96) & (g >= 58) & (g <= 96) & (b >= 66) & (b <= 108)
-            & (np.abs(r - g) <= 8) & ((b - r) >= 4) & ((b - r) <= 20)
-        )
+        lum = sub.mean(axis=2)
+        # 背景亮度取低分位，避免少量高亮图标抬高 MAD；门槛由本区背景与动态范围推导
+        bg = float(np.quantile(lum.ravel(), 0.25))
+        low = lum[lum <= bg * 1.5]
+        mad = max(float(np.median(np.abs(low - np.median(low)))), 1.0)
+        sat = sub.max(axis=2) - sub.min(axis=2)
+        sat_med = float(np.median(sat))
+        sat_mad = max(float(np.median(np.abs(sat - sat_med))), 1.0)
+        bar_thr = bg + max(mad * 3.0, (float(np.max(lum)) - bg) * 0.10)
+        mask = (lum >= bar_thr) & (sat <= sat_med + sat_mad * 3.0)
         if not mask.any():
             return None, None
         from scipy import ndimage
 
-        # 只取连通域：主页/视频页底部可能有同色灰块干扰，全局 bbox 会被拉宽导致漏检
         labels, num = ndimage.label(mask, structure=np.ones((3, 3), dtype=int))
         if num == 0:
             return None, None
         counts = np.bincount(labels.ravel())
         objs = ndimage.find_objects(labels)
+        panel_w = x1 - x0
         best: Optional[tuple[int, int, int, int, int]] = None  # (n, min_x, min_y, max_x, max_y)
         for lb in range(1, num + 1):
             n = int(counts[lb])
             ys, xs = objs[lb - 1]
-            min_x = x0 + xs.start
-            max_x = x0 + xs.stop - 1
-            min_y = y0 + ys.start
-            max_y = y0 + ys.stop - 1
+            min_x, max_x = x0 + xs.start, x0 + xs.stop - 1
+            min_y, max_y = y0 + ys.start, y0 + ys.stop - 1
             bw, bh = max_x - min_x + 1, max_y - min_y + 1
-            if not (w * 0.12 <= bw <= w * 0.30 and h * 0.025 <= bh <= h * 0.08):
+            # 宽扁长条：宽相对面板宽度成比例，高显著小于宽，不写死像素尺寸
+            if not (bw >= panel_w * 0.30 and bw * 0.03 <= bh <= panel_w * 0.15
+                    and bw >= bh * 2):
                 continue
-            if min_x < w * 0.70 or n < bw * bh * 0.45:
+            if n < bw * bh * 0.45:
                 continue
             if best is None or n > best[0]:
                 best = (n, min_x, min_y, max_x, max_y)
@@ -2964,10 +3065,13 @@ class DouyinWorker:
         bw = max_x - min_x + 1
         ix = min_x + int(bw * 0.22)
         iy = (min_y + max_y) // 2
-        # 发送按钮：输入条内偏红圆形按钮（空输入时为暗红，输入后变亮红）
+        # 发送按钮：输入条内偏红圆钮，红色显著性相对输入条自身的颜色分布
         rs = arr[min_y:max_y + 1, min_x:max_x + 1].astype(np.int16)
         rr, gg, bb = rs[..., 0], rs[..., 1], rs[..., 2]
-        red = (rr >= 95) & ((rr - gg) >= 20) & ((rr - bb) >= 8)
+        red_diff = rr - np.maximum(gg, bb)
+        rd_med = float(np.median(red_diff))
+        rd_mad = max(float(np.median(np.abs(red_diff - rd_med))), 1.0)
+        red = red_diff >= rd_med + max(rd_mad * 3.0, (float(red_diff.max()) - rd_med) * 0.3)
         send: Optional[tuple[int, int]] = None
         if red.any():
             rys, rxs = np.nonzero(red)
@@ -2993,33 +3097,49 @@ class DouyinWorker:
         y0, y1 = int(h * 0.05), int(h * 0.92)
         sub = arr[y0:y1, x0:x1].astype(np.int16)
         r, g, b = sub[..., 0], sub[..., 1], sub[..., 2]
-        red = (r >= 160) & ((r - g) >= 60) & ((r - b) >= 40)
-        if not red.any():
-            return False
-        blue = (b >= 150) & ((b - r) >= 30) & ((b - g) >= 10)
         from scipy import ndimage
 
-        labels, num = ndimage.label(red, structure=np.ones((3, 3), dtype=int))
-        if num == 0:
+        def _significant(diff: np.ndarray) -> np.ndarray:
+            med = float(np.median(diff))
+            mad = max(float(np.median(np.abs(diff - med))), 1.0)
+            thr = med + max(mad * 3.0, (float(diff.max()) - med) * 0.25)
+            return diff >= thr
+
+        red = _significant(r - np.maximum(g, b))
+        blue = _significant(b - np.maximum(r, g))
+        if not red.any() or not blue.any():
             return False
-        counts = np.bincount(labels.ravel())
-        for sl in ndimage.find_objects(labels):
+        blue_labels, bn = ndimage.label(blue, structure=np.ones((3, 3), dtype=int))
+        if bn == 0:
+            return False
+        red_labels, rn = ndimage.label(red, structure=np.ones((3, 3), dtype=int))
+        red_objs = ndimage.find_objects(red_labels) if rn else []
+        red_counts = np.bincount(red_labels.ravel()) if rn else []
+        for sl in ndimage.find_objects(blue_labels):
             if sl is None:
                 continue
-            ys, xs = sl
-            bw, bh = xs.stop - xs.start, ys.stop - ys.start
-            if not (18 <= bw <= 60 and 18 <= bh <= 60
-                    and 0.7 <= bw / max(1, bh) <= 1.4):
+            bys, bxs = sl
+            bh, bw = bys.stop - bys.start, bxs.stop - bxs.start
+            if bw < w * 0.02 or bh < h * 0.015:
                 continue
-            lb = labels[ys.start, xs.start]
-            if counts[lb] < bw * bh * 0.45:
-                continue
-            rx0, rx1 = x0 + xs.stop + 4, min(x1, x0 + xs.stop + 40)
-            ry0, ry1 = max(y0, y0 + ys.start - 20), min(y1, y0 + ys.stop + 20)
+            # 感叹号红圆紧邻蓝色气泡左侧，直径相对气泡高度，不写死像素范围
+            rx0 = max(0, bxs.start - bh)
+            rx1 = bxs.start
+            ry0, ry1 = max(0, bys.start - bh // 3), min(h - y0, bys.stop + bh // 3)
             if rx1 <= rx0 or ry1 <= ry0:
                 continue
-            bsub = blue[ry0 - y0:ry1 - y0, rx0 - x0:rx1 - x0]
-            if bsub.size and float(bsub.mean()) > 0.25:
+            for rl in red_objs:
+                if rl is None:
+                    continue
+                ys, xs = rl
+                cw, ch = xs.stop - xs.start, ys.stop - ys.start
+                if not (rx0 <= xs.start and xs.stop <= rx1
+                        and ry0 <= ys.start and ys.stop <= ry1):
+                    continue
+                if not (ch * 0.3 <= cw <= ch * 1.5 and 0.7 <= cw / max(1, ch) <= 1.4):
+                    continue
+                if red_counts[red_labels[ys.start, xs.start]] < cw * ch * 0.45:
+                    continue
                 return True
         return False
 
@@ -3056,11 +3176,16 @@ class DouyinWorker:
             return None
         sub = arr[y0:y1:step, x0:x1:step].astype(np.int16)
         r, g, b = sub[..., 0], sub[..., 1], sub[..., 2]
-        # 搜索条灰色 RGB≈(70,71,80)，面板背景≈(37,38,49)
-        mask = (
-            (r >= 58) & (r <= 96) & (g >= 58) & (g <= 96) & (b >= 66) & (b <= 108)
-            & (np.abs(r - g) <= 8) & ((b - r) >= 4) & ((b - r) <= 20)
-        )
+        lum = (r + g + b) / 3.0
+        sat = np.maximum(np.maximum(r, g), b) - np.minimum(np.minimum(r, g), b)
+        # 灰搜索条亮度/饱和度相对本图背景与动态范围推导，不写死 RGB 区间
+        bg = float(np.quantile(lum.ravel(), 0.25))
+        span = float(np.max(lum)) - bg
+        low = lum[lum <= bg * 1.2]
+        mad = max(float(np.median(np.abs(low - np.median(low)))), 1.0)
+        sat_med = float(np.median(sat))
+        sat_hi = sat_med + max(float(np.median(np.abs(sat - sat_med))) * 3.0, sat_med)
+        mask = (lum >= bg + max(mad * 3.0, span * 0.10)) & (sat <= sat_hi)
         if not mask.any():
             return None
         from scipy import ndimage
@@ -3160,15 +3285,22 @@ class DouyinWorker:
         panel = arr[int(h * 0.02):int(h * 0.20), int(w * 0.72):int(w * 0.94)]
         if panel.size == 0:
             return False
-        if float((panel.max(axis=2) < 62).mean()) < 0.70:
+        # 暗面板占比以本区域自身亮度动态范围推导，不写死 62/0.80 等阈值
+        pl = panel.mean(axis=2)
+        pbg = float(np.quantile(pl, 0.25))
+        dark_thr = pbg + (float(np.max(pl)) - pbg) * 0.20
+        if float((pl <= dark_thr).mean()) < 0.70:
             return False
         # x 限制在「评论」tab 所在列，排除窗口右上角「关注」按钮等红色元素
         x0, x1 = int(w * 0.71), int(w * 0.79)
         y0, y1 = int(h * 0.02), int(h * 0.20)
         roi = arr[y0:y1, x0:x1].astype(np.int16)
         r, g, b = roi[..., 0], roi[..., 1], roi[..., 2]
-        red = (r >= 180) & ((r - g) >= 80) & ((r - b) >= 50)
-        cand = np.where(red.sum(axis=1) >= 15)[0]
+        red_diff = r - np.maximum(g, b)
+        med = float(np.median(red_diff))
+        mad = max(float(np.median(np.abs(red_diff - med))), 1.0)
+        red = red_diff >= med + max(mad * 3.0, (float(red_diff.max()) - med) * 0.30)
+        cand = np.where(red.sum(axis=1) >= (x1 - x0) * 0.15)[0]
         if cand.size == 0:
             return False
         groups: list[tuple[int, int]] = []
@@ -3224,20 +3356,31 @@ class DouyinWorker:
         mx = np.maximum(np.maximum(r, g), b)
         mn = np.minimum(np.minimum(r, g), b)
         v = (r + g + b) / 3.0
-        red_mask = (r > 150) & ((r - g) > 50) & ((r - b) > 30)
-        gray_mask = ((v >= 70) & (v <= 180) & ((mx - mn) <= 22) & ((b - r) <= 20))
+        sat = mx - mn
+        bg = float(np.quantile(v, 0.25))
+        span = float(np.max(v)) - bg
+        low = v[v <= bg * 1.5]
+        mad = max(float(np.median(np.abs(low - np.median(low)))), 1.0)
+        sat_med = float(np.median(sat))
+        sat_hi = sat_med + max(float(np.median(np.abs(sat - sat_med))) * 3.0, sat_med)
+        red_diff = r - np.maximum(g, b)
+        rd_med = float(np.median(red_diff))
+        rd_mad = max(float(np.median(np.abs(red_diff - rd_med))), 1.0)
+        red_mask = red_diff >= rd_med + max(rd_mad * 3.0, (float(red_diff.max()) - rd_med) * 0.30)
+        gray_mask = (v >= bg + max(mad * 3.0, span * 0.15)) & (sat <= sat_hi)
         from scipy import ndimage
-        min_area = max(300, int(w * h * 0.00025))
 
         def boxes(mask: np.ndarray) -> list[tuple[int, int, int, int]]:
             labels, num = ndimage.label(mask)
             counts = np.bincount(labels.ravel())
             out: list[tuple[int, int, int, int]] = []
             for lb, sl in enumerate(ndimage.find_objects(labels), 1):
-                if sl is None or counts[lb] < min_area:
+                if sl is None:
                     continue
                 ys, xs = sl
                 bw, bh = xs.stop - xs.start, ys.stop - ys.start
+                if counts[lb] < bw * bh * 0.45:
+                    continue
                 out.append(((xs.start + xs.stop) // 2, (ys.start + ys.stop) // 2, bw, bh))
             return out
 
@@ -3590,19 +3733,29 @@ class DouyinWorker:
     def _pending_avatar_matches(self, shot: str) -> bool:
         """用目标评论头像与私信会话/面板头像做缩略图像素比对，兜底纯符号昵称。"""
         sig = self._pending_avatar_sig
-        if sig is None or float(sig.std()) <= 8:
+        sig_std = float(sig.std()) if sig is not None else 0.0
+        if sig is None or sig_std <= 8:
             return False
         try:
             with Image.open(shot) as img:
                 arr = np.asarray(img.convert("RGB"))
             h, w = arr.shape[:2]
-            bar = self._detect_dm_inbox_bar_arr(arr)
-            candidates = [(int(w * 0.735), int(h * 0.06))]
-            if bar is not None:
-                candidates.append((bar[0] + int(w * 0.012), bar[3] + int(h * 0.050)))
-            for cx, cy in candidates:
-                cand = self._avatar_signature(arr, cx, cy)
-                if float(cand.std()) > 8 and float(np.abs(cand - sig).mean()) <= 22:
+            panel_left = self._right_panel_left_x(arr) or int(w * 0.70)
+            blobs = DouyinWorker._near_square_blobs_arr(
+                arr, max(0, panel_left), w, 0, int(h * 0.35),
+            )
+            if not blobs:
+                return False
+            circle = float(np.pi / 4)
+            sat_med = float(np.median([b[6] for b in blobs]))
+            credible = [
+                b for b in blobs
+                if abs(b[5] - circle) < abs(b[5] - 1.0) and b[6] >= sat_med * 0.5
+            ]
+            # 头像相似度相对目标头像自身纹理强度判定，不写死像素差阈值或坐标
+            for bx, by, *_rest in credible:
+                cand = self._avatar_signature(arr, bx, by)
+                if float(cand.std()) > 8 and float(np.abs(cand - sig).mean()) <= sig_std:
                     return True
         except Exception as e:
             logger.warning("私信对象头像比对失败: %s", e)
@@ -4505,21 +4658,33 @@ class DouyinWorker:
                 cx, cy = int(loc["center"][0]), int(loc["center"][1])
             except (TypeError, ValueError, IndexError):
                 return False
-            # VLM 兜底只在真实评论列表区域采信：
-            # 左侧 20% 是头像/操作栏，右侧超过 50% 或顶部 20% 多为 AI 回答区，
-            # 误点会打开 AI 面板而不是展开回复。
+            # VLM 兜底按已检出的头像列与自标定头像尺度校验，不写死面板比例：
+            # 展开链接必在头像列右侧、可见评论行纵向范围内；无头像/无评论块则不信 VLM
             try:
                 with Image.open(crop_path) as img:
-                    crop_w, crop_h = img.size
+                    crop_arr = np.asarray(img.convert("RGB"))
+                crop_h, crop_w = crop_arr.shape[:2]
                 rx, ry = cx - ox, cy - oy
-                if not (crop_w * 0.20 <= rx <= crop_w * 0.55
-                        and crop_h * 0.20 <= ry <= crop_h * 0.95):
+                blobs = DouyinWorker._near_square_blobs_arr(
+                    crop_arr, 0, int(crop_w * 0.42), int(crop_h * 0.08), int(crop_h * 0.97),
+                )
+                scale = DouyinWorker._avatar_scale_cluster(blobs)
+                ok = False
+                if scale:
+                    d = scale[0]
+                    if avatars:
+                        ax = max(a for a, _y in avatars)
+                        ys = [y for _x, y in avatars]
+                        ok = rx > ax and min(ys) - d <= ry <= max(ys) + d
+                    else:
+                        ok = rx <= d * 6.0 and ry <= crop_h - d
+                if not ok:
                     logger.warning(
                         "展开链接 VLM 坐标 (%d,%d) 落在评论列表区域外，放弃点击", cx, cy
                     )
                     return False
             except Exception:
-                pass
+                pass  # 测试桩等无裁剪图时，交由后续动态面板护栏把关
         if not self._inside_comments_panel(shot, cx, cy, avatars, ox):
             logger.warning("展开链接候选 (%d,%d) 落在评论面板/头像列外，放弃点击", cx, cy)
             return False

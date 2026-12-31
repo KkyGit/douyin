@@ -5,6 +5,9 @@
 
 ## v3.3.27 (2026-12-28)
 
+- **[适配] 全面清除检测链路写死范围，改动态证据判定**：关闭 X、返回箭头、私信输入条、消息搜索条、主页私信按钮、连播开关、右侧操作列/评论图标、评论 tab/主页按钮对、发送失败感叹号、头像缩略图比对、VLM 展开链接区域、搜索结果卡片、顶部搜索框、作品返回箭头等，统一改为「本图背景/动态范围/MAD 推导门槛 + 相对尺寸与位置关系」；共享 `_bright_clusters_dynamic_arr` 替代写死 `thr`/面积范围。真实截图回归各状态判定与坐标不变，全量 150 passed。
+  涉及：`douyin_worker.py`（多数 `_detect_*` 与 `_has_*` 方法） `tests/test_douyin_worker.py`
+
 - **[评论] 巨大输入条伪块绑架直径标定导致瞎点头像**：底部输入条粘连成 351×267 近圆块时，`max(side)*0.5` 噪声下限被抬到 154.5，真实 94px 头像全被滤掉，直径误标定为 309px，Hough 兜底按 108~263px 半径在文字上找假圆心，出现连续点同一昵称却进不了主页。修复：`_avatar_scale_cluster` 改为「圆度 + 相对本图噪声的色彩显著性 + 同尺寸同列支持度」筛出可信头像块后再聚类主尺度；候选尺寸带相对稳健主尺度推导；Hough 半径改由主簇边长范围推导，不再用固定比例，且彻底移除 `max(side)` 标尺。
   涉及：`douyin_worker.py`(_near_square_blobs_arr/_avatar_scale_cluster/_calibrate_avatar_diameter/_detect_comment_avatars_hough_arr/_detect_comment_avatars_arr) `tests/test_douyin_worker.py`（新增 1 例）
 
