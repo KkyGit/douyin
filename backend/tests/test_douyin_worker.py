@@ -3452,6 +3452,33 @@ def test_avatars_in_mixed_sizes_and_single_column_are_kept():
     assert abs(got[2][0] - 180) <= 6 and abs(got[2][1] - 1100) <= 6
 
 
+def test_giant_input_bar_blob_does_not_poison_avatar_scale():
+    """底部粘连的巨大灰白块不能抬高尺寸下限、把真实彩色头像全部滤掉"""
+    import numpy as np
+    from PIL import Image, ImageDraw
+
+    rng = np.random.default_rng(11)
+    crop = Image.new("RGB", (900, 1600), (26, 28, 38))
+    yy, xx = np.ogrid[:1600, :900]
+    for cy in (440, 761, 1289):
+        disk = ((xx - 70) ** 2 + (yy - cy) ** 2) <= 47 ** 2
+        tex = np.stack([rng.normal(150, 35, (1600, 900)).clip(40, 230),
+                        rng.normal(120, 35, (1600, 900)).clip(40, 230),
+                        rng.normal(100, 35, (1600, 900)).clip(40, 230)], axis=2).astype(np.uint8)
+        a = np.asarray(crop).copy()
+        a[disk] = tex[disk]
+        crop = Image.fromarray(a)
+    # 底部输入条粘连成 351x267 的近圆灰块
+    ImageDraw.Draw(crop).rounded_rectangle((20, 1360, 371, 1590), radius=80, fill=(70, 71, 80))
+
+    raw = DouyinWorker._near_square_blobs_arr(np.asarray(crop), 18, 378, 128, 1552)
+    d, cluster = DouyinWorker._avatar_scale_cluster(raw)
+    assert 80 <= d <= 110, d
+    assert max(cluster) <= 120
+    got = DouyinWorker._detect_comment_avatars_arr(None, np.asarray(crop))
+    assert [y for _x, y in got] == [440, 761, 1289], got
+
+
 def test_hough_avatar_fallback_when_components_merge_with_text():
     """头像与昵称粘连导致连通域漏检时，Hough 圆列兜底检出真实头像列"""
     import numpy as np

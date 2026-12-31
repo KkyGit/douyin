@@ -1953,11 +1953,12 @@ class DouyinWorker:
     @staticmethod
     def _near_square_blobs_arr(
         arr: np.ndarray, x0: int, x1: int, y0: int, y1: int,
-    ) -> list[tuple[int, int, float, int, int, float]]:
-        """提取左列区域的近圆连通块 (cx, cy, side, bw, bh, solidity)。
+    ) -> list[tuple[int, int, float, int, int, float, float]]:
+        """提取左列区域的近圆连通块 (cx, cy, side, bw, bh, solidity, saturation)。
 
         色差与亮度门槛均取自当前区域自身的中位数/MAD 分布，不写死像素亮度；
-        solidity=面积/包围盒面积（圆≈π/4，方块≈1）用于几何圆度证据。
+        solidity=面积/包围盒面积（圆≈π/4，方块≈1）用于几何圆度证据；
+        saturation=块内平均 RGB 极差，用于区分彩色头像与灰白文字/控件。
         """
         from scipy import ndimage
 
@@ -1974,7 +1975,9 @@ class DouyinWorker:
         if num == 0:
             return []
         counts = np.bincount(labels.ravel())
-        blobs: list[tuple[int, int, float, int, int, float]] = []
+        sat_map = sub.max(axis=2) - sub.min(axis=2)
+        sat_sums = np.bincount(labels.ravel(), weights=sat_map.ravel())
+        blobs: list[tuple[int, int, float, int, int, float, float]] = []
         for lb, sl in enumerate(ndimage.find_objects(labels), 1):
             if sl is None:
                 continue
@@ -1991,46 +1994,51 @@ class DouyinWorker:
                     x0 + (xs.start + xs.stop) // 2,
                     y0 + (ys.start + ys.stop) // 2,
                     (bw + bh) / 2.0, bw, bh, solidity,
+                    float(sat_sums[lb] / max(1, area)),
                 ))
         return blobs
 
     @staticmethod
-    def _calibrate_avatar_diameter(
-        blobs: list[tuple[int, int, float, int, int, float]],
-    ) -> Optional[float]:
-        """从当前截图的近圆块尺寸分布自标定头像直径：取成竖列最具规模的一簇。
+    def _avatar_scale_cluster(
+        blobs: list[tuple[int, int, float, int, int, float, float]],
+    ) -> Optional[tuple[float, list[float]]]:
+        """按「圆度 + 色彩显著性 + 同尺寸同列支持度」自标定主头像尺寸簇。
 
-        尺寸基线来自本图块大小的中位数，不用裁剪宽度比例或固定像素值。
+        返回 (直径, 簇内边长列表)。不再用全图最大块做噪声下限：单个巨大的
+        输入条/面板伪块无法绑架标定；灰白文字笔画也不因数量多而胜出。
+        所有基线均取自本图分布，容差为相对尺寸的无量纲比例。
         """
         if not blobs:
             return None
-        # 以本图最大近圆块的一半为相对下限，滤掉文字笔画/噪点小斑
-        floor = max(b[2] for b in blobs) * 0.5
-        cands = [b for b in blobs if b[2] >= floor]
-        clusters: list[list[tuple[int, int, float, int, int, float]]] = []
-        for b in sorted(cands, key=lambda t: t[2]):
-            for cl in clusters:
-                d = float(np.median([q[2] for q in cl]))
-                if abs(b[2] - d) <= d * 0.25:
-                    cl.append(b)
-                    break
-            else:
-                clusters.append([b])
+        circle = float(np.pi / 4)
+        sats = np.array([b[6] for b in blobs], dtype=np.float32)
+        sat_base = float(DouyinWorker._noise_baseline(sats))
+        credible = [
+            b for b in blobs
+            if b[6] > sat_base and abs(b[5] - circle) < abs(b[5] - 1.0)
+        ]
+        pool = credible or [b for b in blobs if abs(b[5] - circle) < abs(b[5] - 1.0)] or blobs
+        scored = []
+        for b in pool:
+            bx, side = b[0], b[2]
+            similar = [q for q in pool if abs(q[2] - side) <= side * 0.25]
+            col = [q for q in similar if abs(q[0] - bx) <= side * 0.35]
+            scored.append((len(col), len(similar), b))
+        best_col, _best_sim, anchor = max(scored, key=lambda t: (t[0], t[1]))
+        if best_col <= 1:
+            # 没有任何成列证据（如单屏只有一个头像）时退回同尺寸簇最大者
+            anchor = max(scored, key=lambda t: t[1])[2]
+        side0 = anchor[2]
+        cluster = [q[2] for q in pool if abs(q[2] - side0) <= side0 * 0.25]
+        return float(np.median(cluster)), cluster
 
-        def column_score(cl: list[tuple[int, int, float, int, int, float]]) -> tuple[int, int]:
-            d = float(np.median([q[2] for q in cl]))
-            cols: list[list[tuple[int, int]]] = []
-            for bx, by, *_rest in cl:
-                for col in cols:
-                    if abs(bx - sum(p[0] for p in col) / len(col)) <= d * 0.35:
-                        col.append((bx, by))
-                        break
-                else:
-                    cols.append([(bx, by)])
-            return max((len(c) for c in cols), default=0), len(cl)
-
-        best = max(clusters, key=column_score)
-        return float(np.median([b[2] for b in best]))
+    @staticmethod
+    def _calibrate_avatar_diameter(
+        blobs: list[tuple[int, int, float, int, int, float, float]],
+    ) -> Optional[float]:
+        """从当前截图的近圆块自标定主头像直径（稳健尺寸簇，不受巨大伪块影响）。"""
+        res = DouyinWorker._avatar_scale_cluster(blobs)
+        return res[0] if res else None
 
     @staticmethod
     def _calibrate_diameter_from_heights(
@@ -2100,6 +2108,7 @@ class DouyinWorker:
     @staticmethod
     def _detect_comment_avatars_hough_arr(
         arr: np.ndarray, diameter: Optional[float] = None,
+        cluster_sides: Optional[list[float]] = None,
     ) -> list[tuple[int, int]]:
         """Hough 圆兜底检测评论头像：应对头像与昵称文字粘连导致的连通域漏检。
 
@@ -2118,17 +2127,23 @@ class DouyinWorker:
             return []
         band = arr[y0:, :x1]
         d = diameter
-        if d is None:
-            d = DouyinWorker._calibrate_avatar_diameter(
+        cluster = cluster_sides
+        if cluster is None:
+            res = DouyinWorker._avatar_scale_cluster(
                 DouyinWorker._near_square_blobs_arr(arr, 0, x1, y0, h)
             )
-        if d is None:
+            if res:
+                d, cluster = res
+        if not cluster and d is None:
             # 头像与昵称粘连成横长块时，用连通块高度自标定头像直径（横向拼接
             # 不改变高度），不依赖任何固定像素范围
             d = DouyinWorker._calibrate_diameter_from_heights(arr, 0, x1, y0, h)
         if d is None or d < 2:
             return []
-        min_r, max_r = max(2, int(d * 0.35)), int(d * 0.85)
+        cluster = cluster or [d]
+        # 半径完全由主尺寸簇自身的边长范围推导（±同簇容差），不写死像素/比例
+        min_r = max(2, int(min(cluster) * 0.5 * 0.75))
+        max_r = int(max(cluster) * 0.5 * 1.25)
         if max_r <= min_r:
             return []
         gray = cv2.medianBlur(cv2.cvtColor(band, cv2.COLOR_RGB2GRAY), 5)
@@ -2172,10 +2187,10 @@ class DouyinWorker:
         """在评论面板裁剪图左侧检测圆形头像，返回真实圆心（从上到下）。
 
         每个候选独立按画面证据判定，不再要求「同列 ≥2 个」：
-        - 尺寸下限取本图最大近圆块的一半，随界面自适应；
+        - 主头像尺度取同尺寸+同列支持度最高的稳健簇，不受单个巨大伪块影响，
+          候选尺寸范围相对该主尺度推导（兼容主评论大头像与回复小头像混排）；
         - 几何圆度：实心度更接近圆(π/4)而非方块(1)，排除圆角方块 AI 图标；
-        - 画面证据：相对本图背景噪声的色差与内部纹理，或本图尺寸簇支持度
-          （大头像主评论与小头像缩进回复各自成簇，互不否决）。
+        - 画面证据：相对本图背景噪声的色差与内部纹理，或本图尺寸簇支持度。
         """
         h, w = arr.shape[:2]
         x0, x1 = int(w * 0.02), int(w * 0.42)
@@ -2183,13 +2198,14 @@ class DouyinWorker:
         if y1 <= y0 or x1 <= x0:
             return []
         raw = DouyinWorker._near_square_blobs_arr(arr, x0, x1, y0, y1)
-        d = DouyinWorker._calibrate_avatar_diameter(raw)
-        if d is None:
+        scale = DouyinWorker._avatar_scale_cluster(raw)
+        if scale is None:
             return DouyinWorker._detect_comment_avatars_hough_arr(arr)
-        floor = max(b[2] for b in raw) * 0.5
-        cands = [b for b in raw if b[2] >= floor]
+        d, cluster = scale
+        # 尺寸带相对稳健主尺度推导：排除文字笔画与远大于头像的面板伪块
+        cands = [b for b in raw if d * 0.5 <= b[2] <= d * 2.0]
         if not cands:
-            return DouyinWorker._detect_comment_avatars_hough_arr(arr, d)
+            return DouyinWorker._detect_comment_avatars_hough_arr(arr, d, cluster)
         gray = arr.mean(axis=2)
         med = float(np.median(gray))
         mad = max(float(np.median(np.abs(gray - med))), 1.0)
@@ -2201,7 +2217,7 @@ class DouyinWorker:
         sup_med = float(np.median(supports))
         sup_base = float(supports.max() - np.median(np.abs(supports - sup_med)))
         centers: list[tuple[int, int]] = []
-        for i, (bx, by, side, bw, bh, solidity) in enumerate(cands):
+        for i, (bx, by, side, bw, bh, solidity, _sat) in enumerate(cands):
             # 实心度接近圆而非方：圆头像≈π/4，圆角方块图标/输入框≈1
             if abs(solidity - circle) >= abs(solidity - 1.0):
                 continue
@@ -2216,7 +2232,7 @@ class DouyinWorker:
                 centers.append((bx, by))
         centers.sort(key=lambda p: p[1])
         if len(centers) < 2:
-            hough = DouyinWorker._detect_comment_avatars_hough_arr(arr, d)
+            hough = DouyinWorker._detect_comment_avatars_hough_arr(arr, d, cluster)
             if len(hough) > len(centers):
                 return hough
         return centers

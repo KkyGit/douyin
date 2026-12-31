@@ -5,6 +5,9 @@
 
 ## v3.3.27 (2026-12-28)
 
+- **[评论] 巨大输入条伪块绑架直径标定导致瞎点头像**：底部输入条粘连成 351×267 近圆块时，`max(side)*0.5` 噪声下限被抬到 154.5，真实 94px 头像全被滤掉，直径误标定为 309px，Hough 兜底按 108~263px 半径在文字上找假圆心，出现连续点同一昵称却进不了主页。修复：`_avatar_scale_cluster` 改为「圆度 + 相对本图噪声的色彩显著性 + 同尺寸同列支持度」筛出可信头像块后再聚类主尺度；候选尺寸带相对稳健主尺度推导；Hough 半径改由主簇边长范围推导，不再用固定比例，且彻底移除 `max(side)` 标尺。
+  涉及：`douyin_worker.py`(_near_square_blobs_arr/_avatar_scale_cluster/_calibrate_avatar_diameter/_detect_comment_avatars_hough_arr/_detect_comment_avatars_arr) `tests/test_douyin_worker.py`（新增 1 例）
+
 - **[评论] 单列大头像被按列成员数误杀导致漏点用户**：主评论头像（更大、靠左）与展开回复头像（更小、右缩进）混排时，主评论列本屏只有 1 个头像，`keep = [c for c in cols if len(c) >= 2]` 将其当噪声丢弃，滚动后该用户被跳过。修复：去掉「同列 ≥2」及成员数相关硬规则，改为每个近圆候选独立按画面证据判定——实心度更接近圆(π/4)而非方块(1)排除了圆角方块 AI 图标；色差/纹理相对本图背景 MAD 噪声基线、尺寸簇支持度相对本图分布共同确认，允许多个头像尺寸簇共存。全程无写死像素/数量阈值。
   涉及：`douyin_worker.py`(_near_square_blobs_arr/_calibrate_avatar_diameter/_detect_comment_avatars_arr) `tests/test_douyin_worker.py`（新增 1 例）
 
