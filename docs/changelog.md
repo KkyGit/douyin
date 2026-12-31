@@ -5,6 +5,9 @@
 
 ## v3.3.27 (2026-12-28)
 
+- **[去重] 抖音号主键 + 头像/符号兜底，修复纯表情昵称反复私信**：中心库 `douyin_messages` / `douyin_click_events` 增 `douyin_uid`、`avatar_sig` 列与 `(account, douyin_uid)` 索引（幂等迁移，PostgreSQL/SQLite 兼容）；主页阶段读取 `douyin_id` 先按 uid 精确判重再决定是否点私信，发送落库写入 uid/头像签名；`is_douyin_user_messaged_recently` 按 uid → 头像 → 昵称优先级判重；纯表情/符号昵称归一化退化为去空白/变体符的符号身份键，不再归一化为空导致内存与数据库去重短路。
+  涉及：`database.py` `douyin_worker.py` `tests/test_douyin_worker.py`（新增 2 例）
+
 - **[评论] 巨大输入条伪块绑架直径标定导致瞎点头像**：底部输入条粘连成 351×267 近圆块时，`max(side)*0.5` 噪声下限被抬到 154.5，真实 94px 头像全被滤掉，直径误标定为 309px，Hough 兜底按 108~263px 半径在文字上找假圆心，出现连续点同一昵称却进不了主页。修复：`_avatar_scale_cluster` 改为「圆度 + 相对本图噪声的色彩显著性 + 同尺寸同列支持度」筛出可信头像块后再聚类主尺度；候选尺寸带相对稳健主尺度推导；Hough 半径改由主簇边长范围推导，不再用固定比例，且彻底移除 `max(side)` 标尺。
   涉及：`douyin_worker.py`(_near_square_blobs_arr/_avatar_scale_cluster/_calibrate_avatar_diameter/_detect_comment_avatars_hough_arr/_detect_comment_avatars_arr) `tests/test_douyin_worker.py`（新增 1 例）
 

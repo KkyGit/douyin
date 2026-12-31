@@ -35,6 +35,7 @@ from app.models.database import (
     get_douyin_conversion_counts,
     get_douyin_today_count,
     is_douyin_user_messaged_recently,
+    normalize_douyin_uid,
     normalize_douyin_username,
     record_douyin_click,
     record_douyin_message,
@@ -309,6 +310,8 @@ class DouyinWorker:
         # 本次点击对应的话术/营销上下文（点击时确定，发送时落库）
         self._pending_message: str = ""
         self._pending_avatar_sig: Optional[np.ndarray] = None
+        self._pending_avatar_sig_hex: str = ""  # 持久化头像身份键
+        self._pending_uid: str = ""             # 抖音号（稳定身份主键）
         self._pending_template_name: str = ""
         self._pending_intent_keyword: str = ""
         self._pending_comment_text: str = ""
@@ -789,6 +792,9 @@ class DouyinWorker:
         if not isinstance(raw, dict) or "error" in raw:
             logger.warning("主页身份信息识别异常(%s): %s", target, raw)
             return False, "主页身份识别失败", {}
+        uid = normalize_douyin_uid(raw.get("douyin_id"))
+        if uid:
+            self._pending_uid = uid
         info = {
             "works_count": self._parse_profile_count(raw.get("works_count")),
             "following_count": self._parse_profile_count(raw.get("following_count")),
@@ -801,6 +807,22 @@ class DouyinWorker:
         logger.info("主页身份校验 %s: %s | %s", target, "通过" if ok else "跳过", reason or info)
         self._flow_add(judgment=f"主页身份校验{'通过' if ok else '不通过'}({reason or '符合筛选'})")
         return ok, reason, info
+
+    def _read_profile_uid(self, shot: str) -> str:
+        """读取当前主页的抖音号作为稳定身份主键（已识别过则复用，避免重复 VLM）"""
+        if self._pending_uid:
+            return self._pending_uid
+        try:
+            crop_path, _, _ = self._crop(shot, tuple(self.crop["profile_top"]))
+            raw = self.vlm.recognize_douyin_profile_info(crop_path)
+            uid = normalize_douyin_uid(raw.get("douyin_id")) if isinstance(raw, dict) else ""
+            if uid:
+                self._pending_uid = uid
+                logger.info("主页抖音号识别: %s", uid)
+            return uid
+        except Exception as e:
+            logger.warning("抖音号识别失败（回退昵称/头像去重）: %s", e)
+            return ""
 
     @staticmethod
     def _parse_publish_date(value: Any, today: Optional[date] = None) -> Optional[date]:
@@ -1073,6 +1095,7 @@ class DouyinWorker:
                 video_index=self._video_index if video_index is None else video_index,
                 intent_keyword="" if intent_keyword is None else intent_keyword,
                 template_name="" if template_name is None else template_name,
+                avatar_sig=self._pending_avatar_sig_hex,
             )
         except Exception as e:
             logger.warning("记录抖音点击事件失败(%s): %s", username, e)
@@ -1136,6 +1159,8 @@ class DouyinWorker:
                 click_event_id=event_id,
                 panel_username=panel_username,
                 normalized_username=normalize_douyin_username(username),
+                douyin_uid=self._pending_uid,
+                avatar_sig=self._pending_avatar_sig_hex,
                 video_index=self._pending_video_index,
                 intent_keyword=self._pending_intent_keyword,
                 template_name=self._pending_template_name,
@@ -1160,6 +1185,8 @@ class DouyinWorker:
         self._pending_comment_text = ""
         self._pending_video_index = self._video_index
         self._pending_avatar_sig = None
+        self._pending_avatar_sig_hex = ""
+        self._pending_uid = ""
 
     # ----------------- 主循环 -----------------
 
@@ -2639,6 +2666,7 @@ class DouyinWorker:
         x, y = self.browser.douyin_screenshot_to_screen(ax, ay)
         if crop_arr is not None:
             self._pending_avatar_sig = self._avatar_signature(crop_arr, ax, ay)
+            self._pending_avatar_sig_hex = self._pending_avatar_sig.astype(np.uint8).tobytes().hex()
         self._set_step(f"点击用户「{name}」的头像进入主页")
         # 真正点击前落库：点击事件 id 保存到当前上下文，发送时再关联
         self._current_click_event_id = self._record_click_event(
@@ -3379,6 +3407,29 @@ class DouyinWorker:
                         self._note_no_progress()
                         return
 
+        # 主页阶段先读抖音号，按 uid/头像在中心库判重，命中则根本不点私信
+        uid = self._read_profile_uid(shot)
+        try:
+            if is_douyin_user_messaged_recently(
+                target, self.dedup_days, account=self.account or None,
+                uid=uid, avatar_sig=self._pending_avatar_sig_hex,
+            ):
+                reason = f"主页去重命中(uid={uid or '无'})"
+                logger.info("用户「%s」%s，跳过私信", target, reason)
+                self._flow_add(judgment=reason, result="已跳过（重复用户）")
+                self._bump("duplicate_skipped")
+                self._bump("total_skipped")
+                self._add_decision(target, "skipped", reason)
+                self._update_plan(target, "skipped", reason)
+                self._update_click_event("failed", skip_reason=reason)
+                self._mark_processed(target)
+                self._after_send = True
+                self._pending_user = ""
+                self._reset_progress()
+                return
+        except Exception as e:
+            logger.warning("主页去重查询失败(%s，按未发送继续): %s", target, e)
+
         self._set_step(f"主页：给「{target}」发送私信...")
         detected = self._locate_profile_dm_button(shot)
         if not detected:
@@ -3881,6 +3932,7 @@ class DouyinWorker:
         try:
             if is_douyin_user_messaged_recently(
                 target, self.dedup_days, account=self.account or None,
+                uid=self._pending_uid, avatar_sig=self._pending_avatar_sig_hex,
             ):
                 reason = "发送前数据库去重命中"
                 logger.info("用户「%s」%s，跳过发送", target, reason)

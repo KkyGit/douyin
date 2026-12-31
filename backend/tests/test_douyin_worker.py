@@ -3479,6 +3479,49 @@ def test_giant_input_bar_blob_does_not_poison_avatar_scale():
     assert [y for _x, y in got] == [440, 761, 1289], got
 
 
+def test_uid_and_symbol_identity_dedup(monkeypatch, tmp_path: Path):
+    """抖音号改昵称后仍能判重，纯表情昵称也不再因归一化为空而重复私信"""
+    from app.models import database as db
+
+    monkeypatch.setattr(db, "get_db_path", lambda: tmp_path / "dedup.db")
+    db.init_db()
+
+    db.record_douyin_message(
+        "旧昵称", "你好", status="sent", account="acc1", douyin_uid="60658294",
+        avatar_sig="sig-old",
+    )
+    assert db.is_douyin_user_messaged_recently(
+        "完全不同的新昵称", 30, "acc1", uid="60658294",
+    )
+    assert not db.is_douyin_user_messaged_recently(
+        "完全不同的新昵称", 30, "acc1", uid="99999999", avatar_sig="sig-other",
+    )
+    assert db.is_douyin_user_messaged_recently(
+        "新昵称", 30, "acc1", avatar_sig="sig-old",
+    )
+
+    db.record_douyin_message("👈👉", "你好", status="sent", account="acc1")
+    assert db.normalize_douyin_username("👈👉") == "👈👉"
+    assert db.is_douyin_user_messaged_recently("👈👉", 30, "acc1")
+    assert not db.douyin_usernames_match("👈👉", "👉👈")
+
+
+def test_profile_uid_dedup_skips_before_dm(monkeypatch):
+    """主页读到抖音号且已私信过时，不点击私信按钮"""
+    w, vlm, _browser, _ = make_worker()
+    w._pending_user = "新昵称"
+    monkeypatch.setattr(w, "_read_profile_uid", lambda shot: "60658294")
+    monkeypatch.setattr(dw, "is_douyin_user_messaged_recently", lambda *a, **k: True)
+    clicks = []
+    w._click = lambda x, y, desc: clicks.append(desc)
+
+    w._action_on_profile("/tmp/dy.png", "新昵称")
+
+    assert clicks == []
+    assert w._stats["duplicate_skipped"] == 1
+    assert w._pending_user == ""
+
+
 def test_hough_avatar_fallback_when_components_merge_with_text():
     """头像与昵称粘连导致连通域漏检时，Hough 圆列兜底检出真实头像列"""
     import numpy as np
